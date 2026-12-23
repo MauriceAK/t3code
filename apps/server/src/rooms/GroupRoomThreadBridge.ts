@@ -6,6 +6,7 @@ import {
   GroupRoomTitle,
   MessageId,
   ProviderInstanceId,
+  RunId,
   ThreadId,
   TurnItemId,
   type GroupRoomDetail,
@@ -79,10 +80,14 @@ function makeThreadMessageEvents(input: {
 }): ReadonlyArray<OrchestrationV2DomainEvent> {
   const at = DateTime.makeUnsafe(input.createdAt);
   const turnItemId = TurnItemId.make(`${input.eventPrefix}:turn-item:${input.messageId}`);
+  // Give each mirrored assistant message its own distinct runId + final_answer phase so T3's
+  // ThreadFeed never folds consecutive messages from different room participants into a work log.
+  const assistantRunId =
+    input.role === "assistant" ? RunId.make(`${input.eventPrefix}:run:${input.messageId}`) : null;
   const common = {
     id: turnItemId,
     threadId: input.threadId,
-    runId: null,
+    runId: assistantRunId,
     nodeId: null,
     providerThreadId: null,
     providerTurnId: null,
@@ -100,7 +105,7 @@ function makeThreadMessageEvents(input: {
     creationSource: "server",
     id: input.messageId,
     threadId: input.threadId,
-    runId: null,
+    runId: assistantRunId,
     nodeId: null,
     role: input.role,
     text: input.text,
@@ -124,6 +129,7 @@ function makeThreadMessageEvents(input: {
       : {
           ...common,
           type: "assistant_message",
+          phase: "final_answer",
           messageId: input.messageId,
           text: input.text,
           streaming: false,
