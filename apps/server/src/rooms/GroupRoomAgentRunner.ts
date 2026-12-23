@@ -6,20 +6,30 @@ import {
   GroupRoomError,
   MessageId,
   ThreadId,
+  type GroupRoomAgentProgressPhase,
   type GroupRoomDispatchId,
   type GroupRoomId,
   type ModelSelection,
+  type OrchestrationV2TurnItem,
   type ProjectId,
   type RunId,
   type RuntimeMode,
 } from "@t3tools/contracts";
 import { randomUuidV4 } from "@t3tools/provider-core/server/randomUuid";
 import * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+
+export interface GroupRoomAgentProgressUpdate {
+  readonly phase: GroupRoomAgentProgressPhase;
+  readonly summary: string | null;
+  readonly reasoningText: string | null;
+}
 
 export interface GroupRoomAgentRunInput {
   readonly roomId: GroupRoomId;
@@ -45,6 +55,7 @@ export interface GroupRoomAgentRunInput {
     readonly threadId: ThreadId | null;
     readonly runId: RunId | null;
   }) => Effect.Effect<void>;
+  readonly onProgress?: (progress: GroupRoomAgentProgressUpdate) => Effect.Effect<void>;
 }
 
 export interface GroupRoomAgentRunResult {
@@ -72,6 +83,73 @@ export class GroupRoomAgentRunner extends Context.Service<
 
 const WAIT_SLICE_MS = 30_000;
 const MAX_WAIT_SLICES = 20;
+const PROGRESS_POLL_INTERVAL = Duration.millis(700);
+const PROGRESS_REASONING_MAX_CHARS = 3_500;
+
+function summarizeTurnItemActivity(item: OrchestrationV2TurnItem): string | null {
+  switch (item.type) {
+    case "reasoning":
+      return "Thinking...";
+    case "command_execution":
+      return "Running command...";
+    case "file_change":
+      return "Editing files...";
+    case "file_search":
+      return "Searching files...";
+    case "web_search":
+      return "Searching the web...";
+    case "subagent":
+      return "Running subagent...";
+    case "dynamic_tool":
+      return item.toolName ? `Using ${item.toolName}...` : "Using tool...";
+    case "assistant_message":
+      return "Writing reply...";
+    default:
+      return null;
+  }
+}
+
+function extractProgressFromTurnItems(
+  turnItems: ReadonlyArray<OrchestrationV2TurnItem>,
+  runId: RunId | null,
+): GroupRoomAgentProgressUpdate | null {
+  const relevant = runId === null ? turnItems : turnItems.filter((item) => item.runId === runId);
+  if (relevant.length === 0) return null;
+
+  const reasoningParts: Array<string> = [];
+  let latestSummary: string | null = null;
+  let phase: GroupRoomAgentProgressPhase = "thinking";
+
+  for (const item of relevant) {
+    if (item.type === "reasoning" && item.text.trim().length > 0) {
+      reasoningParts.push(item.text.trim());
+    }
+    const label = summarizeTurnItemActivity(item);
+    if (label !== null) {
+      latestSummary = label;
+      if (item.type === "assistant_message") {
+        phase = "streaming";
+      } else if (item.type !== "reasoning") {
+        phase = "working";
+      }
+    }
+  }
+
+  const combinedReasoning = reasoningParts.join("\n\n").trim();
+  const clippedReasoning =
+    combinedReasoning.length > PROGRESS_REASONING_MAX_CHARS
+      ? `${combinedReasoning.slice(0, PROGRESS_REASONING_MAX_CHARS)}...`
+      : combinedReasoning.length > 0
+        ? combinedReasoning
+        : null;
+
+  if (latestSummary === null && clippedReasoning === null) return null;
+  return {
+    phase,
+    summary: latestSummary ?? "Thinking...",
+    reasoningText: clippedReasoning,
+  };
+}
 
 const mapRunError =
   (detail: string) =>
@@ -605,6 +683,38 @@ const makeFromOrchestration = Effect.gen(function* () {
 
     const { effectiveProjectId, threadId, runId } = started;
 
+    let lastProgressDigest = "";
+    const emitProgress = (update: GroupRoomAgentProgressUpdate) => {
+      if (!input.onProgress) return Effect.void;
+      const digest = `${update.phase}|${update.summary ?? ""}|${update.reasoningText ?? ""}`;
+      if (digest === lastProgressDigest) return Effect.void;
+      lastProgressDigest = digest;
+      return input.onProgress(update).pipe(Effect.ignore);
+    };
+
+    const progressFiber =
+      input.onProgress && typeof threadManagement.getThreadRecords === "function"
+        ? yield* Effect.gen(function* () {
+            yield* emitProgress({
+              phase: "thinking",
+              summary: "Thinking...",
+              reasoningText: null,
+            });
+            while (!input.isCancelled?.()) {
+              yield* Effect.sleep(PROGRESS_POLL_INTERVAL);
+              if (input.isCancelled?.()) break;
+              const polled = yield* threadManagement
+                .getThreadRecords(threadId, ["turnItems"])
+                .pipe(Effect.result);
+              if (polled._tag !== "Success") continue;
+              const extracted = extractProgressFromTurnItems(polled.success.turnItems ?? [], runId);
+              if (extracted !== null) {
+                yield* emitProgress(extracted);
+              }
+            }
+          }).pipe(Effect.ignore, Effect.forkChild)
+        : null;
+
     const waitLoop = Effect.gen(function* () {
       let finalRun = null;
       let timedOut = true;
@@ -623,6 +733,20 @@ const makeFromOrchestration = Effect.gen(function* () {
       }
       return { finalRun, timedOut };
     }).pipe(
+      Effect.ensuring(
+        Effect.gen(function* () {
+          if (progressFiber !== null) {
+            yield* Fiber.interrupt(progressFiber);
+          }
+          if (input.onProgress) {
+            yield* emitProgress({
+              phase: "done",
+              summary: null,
+              reasoningText: null,
+            });
+          }
+        }).pipe(Effect.ignore),
+      ),
       Effect.onInterrupt(() =>
         interruptSpecificRun({
           roomId: input.roomId,

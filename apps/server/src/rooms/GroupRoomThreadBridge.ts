@@ -1,6 +1,7 @@
 import {
   CommandId,
   EventId,
+  GroupRoomDisplayName,
   GroupRoomError,
   GroupRoomId,
   GroupRoomTitle,
@@ -9,6 +10,7 @@ import {
   RunId,
   ThreadId,
   TurnItemId,
+  type GroupRoomAgentProgress,
   type GroupRoomDetail,
   type GroupRoomMessage,
   type ModelSelection,
@@ -187,7 +189,36 @@ const make = Effect.gen(function* () {
   const projectStore = yield* ProjectStore.ProjectStoreV2;
   const serviceScope = yield* Effect.scope;
   const roomLocks = new Map<string, Semaphore.Semaphore>();
-  let localNoticeOrdinal = 10_000_000;
+  const threadMaxOrdinal = new Map<string, number>();
+  const liveProgressState = new Map<
+    string,
+    {
+      readonly threadId: ThreadId;
+      readonly ordinal: number;
+      readonly startedAt: DateTime.Utc;
+      tick: number;
+      lastText: string;
+      lastTitle: string;
+    }
+  >();
+
+  const allocateOrdinal = Effect.fn("GroupRoomThreadBridge.allocateOrdinal")(function* (
+    threadId: ThreadId,
+    minOrdinal = 0,
+  ) {
+    let current = threadMaxOrdinal.get(threadId);
+    if (current === undefined) {
+      const rows = yield* sql<{ readonly max_ord: number | null }>`
+        SELECT MAX(ordinal) AS max_ord
+        FROM orchestration_v2_turn_item_positions
+        WHERE thread_id = ${threadId}
+      `.pipe(Effect.orElseSucceed(() => []));
+      current = rows[0]?.max_ord ?? 0;
+    }
+    const next = Math.max(current + 1, minOrdinal);
+    threadMaxOrdinal.set(threadId, next);
+    return next;
+  });
 
   const withRoomSyncLock = <A, E, R>(
     roomId: string,
@@ -208,11 +239,12 @@ const make = Effect.gen(function* () {
   ) {
     const id = MessageId.make(`room-notice:${roomId}:${yield* randomUuidV4}`);
     const now = yield* DateTime.now.pipe(Effect.map(DateTime.formatIso));
+    const ordinal = yield* allocateOrdinal(threadId);
     const events = makeThreadMessageEvents({
       eventPrefix: "room-mirror",
       threadId,
       messageId: id,
-      ordinal: ++localNoticeOrdinal,
+      ordinal,
       role: "assistant",
       text,
       createdAt: now,
@@ -338,11 +370,12 @@ const make = Effect.gen(function* () {
       const formatted = formatRoomMessageForThread(msg, detail.room.localMemberId);
       const overrideId = options?.messageIdByRoomMessageId?.get(msg.id);
       const messageId = overrideId ?? MessageId.make(`room-mirror:${roomId}:${msg.seq}`);
+      const ordinal = yield* allocateOrdinal(threadId, msg.seq);
       const events = makeThreadMessageEvents({
         eventPrefix: "room-mirror",
         threadId,
         messageId,
-        ordinal: msg.seq,
+        ordinal,
         role: formatted.role,
         text: formatted.text,
         createdAt: msg.createdAt,
@@ -386,11 +419,91 @@ const make = Effect.gen(function* () {
     }
   });
 
+  const applyAgentProgress = Effect.fn("GroupRoomThreadBridge.applyAgentProgress")(function* (
+    roomId: GroupRoomId,
+    progress: GroupRoomAgentProgress,
+  ) {
+    const rows = yield* sql<{ readonly mirror_thread_id: string | null }>`
+      SELECT mirror_thread_id FROM group_rooms WHERE id = ${roomId} LIMIT 1
+    `.pipe(Effect.orElseSucceed(() => []));
+    const mirrorIdRaw = rows[0]?.mirror_thread_id;
+    if (!mirrorIdRaw) return;
+    const threadId = ThreadId.make(mirrorIdRaw);
+
+    const key = `${roomId}:${progress.dispatchId}`;
+    const at = DateTime.makeUnsafe(progress.updatedAt);
+    let state = liveProgressState.get(key);
+    if (!state) {
+      if (progress.phase === "done") return;
+      const ordinal = yield* allocateOrdinal(threadId);
+      state = {
+        threadId,
+        ordinal,
+        startedAt: at,
+        tick: 0,
+        lastText: "",
+        lastTitle: `@${progress.agentHandle}: Thinking...`,
+      };
+      liveProgressState.set(key, state);
+    }
+
+    state.tick += 1;
+    const isDone = progress.phase === "done";
+    const summaryLabel = progress.summary ?? (isDone ? "Finished" : "Thinking...");
+    const title = isDone
+      ? `@${progress.agentHandle}: Thought`
+      : `@${progress.agentHandle}: ${summaryLabel}`;
+    const bodyText =
+      progress.reasoningText && progress.reasoningText.trim().length > 0
+        ? progress.reasoningText.trim()
+        : state.lastText.length > 0
+          ? state.lastText
+          : `@${progress.agentHandle}: ${summaryLabel}`;
+
+    state.lastText = bodyText;
+    state.lastTitle = title;
+
+    const turnItemId = TurnItemId.make(`room-live:${roomId}:${progress.dispatchId}`);
+    const runId = RunId.make(`room-live-run:${roomId}:${progress.dispatchId}`);
+    const event: OrchestrationV2DomainEvent = {
+      id: EventId.make(`room-live-ev:${roomId}:${progress.dispatchId}:${state.tick}`),
+      type: "turn-item.updated",
+      threadId,
+      occurredAt: at,
+      payload: {
+        id: turnItemId,
+        threadId,
+        runId,
+        nodeId: null,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: state.ordinal,
+        type: "reasoning",
+        title,
+        text: bodyText,
+        streaming: !isDone,
+        status: isDone ? "completed" : "running",
+        startedAt: state.startedAt,
+        completedAt: isDone ? at : null,
+        updatedAt: at,
+      },
+    };
+    yield* eventSink.write({ events: [event] }).pipe(Effect.ignore);
+    if (isDone) {
+      liveProgressState.delete(key);
+    }
+  });
+
   const start = Effect.fn("GroupRoomThreadBridge.start")(function* () {
     yield* syncAllRooms.pipe(Effect.ignore);
-    yield* Stream.runForEach(groupRooms.events, (event) =>
-      event.roomId !== null ? syncRoom(event.roomId).pipe(Effect.asVoid) : syncAllRooms,
-    ).pipe(Effect.ignore, Effect.forkIn(serviceScope), Effect.asVoid);
+    yield* Stream.runForEach(groupRooms.events, (event) => {
+      if (event.type === "agent_progress" && event.roomId !== null && event.progress) {
+        return withRoomSyncLock(event.roomId, applyAgentProgress(event.roomId, event.progress));
+      }
+      return event.roomId !== null ? syncRoom(event.roomId).pipe(Effect.asVoid) : syncAllRooms;
+    }).pipe(Effect.ignore, Effect.forkIn(serviceScope), Effect.asVoid);
   });
 
   const getMentionEntriesForCwd = Effect.fn("GroupRoomThreadBridge.getMentionEntriesForCwd")(
@@ -537,6 +650,71 @@ const make = Effect.gen(function* () {
     }
 
     const lower = text.toLowerCase();
+    if (lower.startsWith("/new ")) {
+      const newTitle = text.slice("/new ".length).trim();
+      if (newTitle.length === 0 || newTitle.length > 120) {
+        const sequence = yield* appendLocalNotice(
+          roomId,
+          command.threadId,
+          "Usage: `/new Room Name` (1-120 characters).",
+        );
+        return { sequence };
+      }
+      const current = yield* groupRooms.get({ roomId });
+      const localMember = current.members.find((m) => m.id === current.room.localMemberId);
+      const displayName = GroupRoomDisplayName.make(localMember?.displayName ?? "Host");
+      const created = yield* groupRooms.create({
+        title: GroupRoomTitle.make(newTitle),
+        displayName,
+        agentHandle: current.room.localAgentHandle,
+        projectId: current.localConfig.projectId,
+        modelSelection: current.localConfig.modelSelection,
+        runtimeMode: current.localConfig.runtimeMode,
+        hostUrl: current.room.hostUrl,
+      });
+      yield* syncRoom(created.room.id);
+      const invite = yield* groupRooms.createInvite({
+        roomId: created.room.id,
+        hostUrl: current.room.hostUrl,
+        maxUses: 10,
+        expiresInHours: 168,
+      });
+      const sequence = yield* appendLocalNotice(
+        roomId,
+        command.threadId,
+        `Created **💬 ${newTitle}** (now in your thread list).\nInvite code (valid 7d, 10 uses):\n\`\`\`\n${invite.inviteCode}\n\`\`\``,
+      );
+      return { sequence };
+    }
+    if (lower.startsWith("/join ")) {
+      const inviteCode = text.slice("/join ".length).trim();
+      if (!inviteCode.startsWith("t3room:")) {
+        const sequence = yield* appendLocalNotice(
+          roomId,
+          command.threadId,
+          "Usage: `/join t3room:...`",
+        );
+        return { sequence };
+      }
+      const current = yield* groupRooms.get({ roomId });
+      const localMember = current.members.find((m) => m.id === current.room.localMemberId);
+      const displayName = GroupRoomDisplayName.make(localMember?.displayName ?? "Member");
+      const joined = yield* groupRooms.join({
+        inviteCode,
+        displayName,
+        agentHandle: current.room.localAgentHandle,
+        projectId: current.localConfig.projectId,
+        modelSelection: current.localConfig.modelSelection,
+        runtimeMode: current.localConfig.runtimeMode,
+      });
+      yield* syncRoom(joined.room.id);
+      const sequence = yield* appendLocalNotice(
+        roomId,
+        command.threadId,
+        `Joined **💬 ${joined.room.title}** (now in your thread list).`,
+      );
+      return { sequence };
+    }
     if (lower.startsWith("/rename ")) {
       const nextTitle = text.slice("/rename ".length).trim();
       if (nextTitle.length === 0 || nextTitle.length > 120) {

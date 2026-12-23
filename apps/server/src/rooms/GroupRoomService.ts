@@ -2297,6 +2297,50 @@ const make = Effect.gen(function* () {
         },
       );
 
+      const onProgress = Effect.fn("GroupRoomService.onProgress")(
+        function* (update: GroupRoomAgentRunner.GroupRoomAgentProgressUpdate) {
+          if (entry.cancelled) return;
+          const progress = {
+            roomId: dispatch.roomId,
+            dispatchId: dispatch.dispatchId,
+            agentHandle: launchConfig.agentHandle,
+            phase: update.phase,
+            summary: update.summary,
+            reasoningText: update.reasoningText,
+            updatedAt: yield* nowIso,
+          };
+          yield* notifyUi({
+            type: "agent_progress",
+            roomId: dispatch.roomId,
+            progress,
+          });
+          if (launchConfig.roomRole === "host") {
+            yield* pushToAllPeers(dispatch.roomId, {
+              type: "progress",
+              progress,
+            });
+          } else {
+            const roomRow = yield* loadRoomRow(dispatch.roomId);
+            if (roomRow.host_url && roomRow.member_token) {
+              yield* postToHostPeer({
+                hostUrl: roomRow.host_url,
+                path: "/messages",
+                memberToken: roomRow.member_token,
+                body: {
+                  kind: "agent_progress",
+                  roomId: dispatch.roomId,
+                  dispatchId: dispatch.dispatchId,
+                  phase: update.phase,
+                  summary: update.summary,
+                  reasoningText: update.reasoningText,
+                } satisfies GroupRoomPeerMessageRequest,
+              });
+            }
+          }
+        },
+        (effect) => Effect.ignore(effect),
+      );
+
       const result = yield* agentRunner.runTurn({
         roomId: dispatch.roomId,
         roomTitle: launchConfig.roomTitle,
@@ -2312,6 +2356,7 @@ const make = Effect.gen(function* () {
         isCancelled: () => entry.cancelled,
         onTurnStarted,
         onInterruptFailed,
+        onProgress,
       });
 
       if (entry.cancelled) return;
@@ -3805,6 +3850,13 @@ const make = Effect.gen(function* () {
       if (reconciled._tag === "Failure") {
         return { status: "resync" };
       }
+    } else if (frame.type === "progress") {
+      if (frame.progress.roomId !== boundRoomId) return { status: "ok" };
+      yield* notifyUi({
+        type: "agent_progress",
+        roomId: boundRoomId,
+        progress: frame.progress,
+      });
     }
     return { status: "ok" };
   });
@@ -5165,6 +5217,32 @@ const make = Effect.gen(function* () {
         reason: "unauthorized",
         detail: "Member does not own the agent for that dispatch.",
       });
+    }
+
+    if (request.kind === "agent_progress") {
+      const agent = agents[0];
+      if (!agent || dispatch.status !== "running") {
+        return { ok: true as const };
+      }
+      const progress = {
+        roomId: request.roomId,
+        dispatchId: request.dispatchId,
+        agentHandle: agent.handle,
+        phase: request.phase,
+        summary: request.summary ? request.summary.slice(0, 200) : null,
+        reasoningText: request.reasoningText ? request.reasoningText.slice(0, 4_000) : null,
+        updatedAt: yield* nowIso,
+      };
+      yield* notifyUi({
+        type: "agent_progress",
+        roomId: request.roomId,
+        progress,
+      });
+      yield* pushToAllPeers(request.roomId, {
+        type: "progress",
+        progress,
+      });
+      return { ok: true as const };
     }
 
     if (request.kind === "agent_reply") {

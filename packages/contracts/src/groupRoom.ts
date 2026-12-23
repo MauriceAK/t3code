@@ -279,9 +279,29 @@ export const GroupRoomLeaveResult = Schema.Struct({
 });
 export type GroupRoomLeaveResult = typeof GroupRoomLeaveResult.Type;
 
+export const GroupRoomAgentProgressPhase = Schema.Literals([
+  "thinking",
+  "working",
+  "streaming",
+  "done",
+]);
+export type GroupRoomAgentProgressPhase = typeof GroupRoomAgentProgressPhase.Type;
+
+export const GroupRoomAgentProgress = Schema.Struct({
+  roomId: GroupRoomId,
+  dispatchId: GroupRoomDispatchId,
+  agentHandle: TrimmedNonEmptyString,
+  phase: GroupRoomAgentProgressPhase,
+  summary: Schema.NullOr(Schema.String),
+  reasoningText: Schema.NullOr(Schema.String),
+  updatedAt: IsoDateTime,
+});
+export type GroupRoomAgentProgress = typeof GroupRoomAgentProgress.Type;
+
 export const GroupRoomEvent = Schema.Struct({
-  type: Schema.Literals(["rooms_changed", "room_removed"]),
+  type: Schema.Literals(["rooms_changed", "room_removed", "agent_progress"]),
   roomId: Schema.NullOr(GroupRoomId),
+  progress: Schema.optionalKey(GroupRoomAgentProgress),
 });
 export type GroupRoomEvent = typeof GroupRoomEvent.Type;
 
@@ -404,6 +424,14 @@ export const GroupRoomPeerMessageRequest = Schema.Union([
     dispatchId: GroupRoomDispatchId,
     error: Schema.String,
   }),
+  Schema.Struct({
+    kind: Schema.Literal("agent_progress"),
+    roomId: GroupRoomId,
+    dispatchId: GroupRoomDispatchId,
+    phase: GroupRoomAgentProgressPhase,
+    summary: Schema.NullOr(Schema.String),
+    reasoningText: Schema.NullOr(Schema.String),
+  }),
 ]);
 export type GroupRoomPeerMessageRequest = typeof GroupRoomPeerMessageRequest.Type;
 
@@ -458,6 +486,10 @@ export const GroupRoomPeerStreamFrame = Schema.Union([
     type: Schema.Literal("reconcile"),
     roomId: GroupRoomId,
     activeDispatchIds: Schema.Array(GroupRoomDispatchId),
+  }),
+  Schema.Struct({
+    type: Schema.Literal("progress"),
+    progress: GroupRoomAgentProgress,
   }),
   Schema.Struct({
     type: Schema.Literal("heartbeat"),
