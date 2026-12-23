@@ -35,6 +35,10 @@ import { PullRequestReviewScreen } from "../features/pull-requests/PullRequestRe
 import { PullRequestScreen } from "../features/pull-requests/PullRequestScreen.tsx";
 import { ReviewCommentScreen } from "../features/review/ReviewCommentScreen.tsx";
 import { ThreadReviewScreen } from "../features/review/ThreadReviewScreen.tsx";
+import { GroupRoomCreateScreen } from "../features/rooms/GroupRoomCreateScreen.tsx";
+import { GroupRoomJoinScreen } from "../features/rooms/GroupRoomJoinScreen.tsx";
+import { GroupRoomScreen } from "../features/rooms/GroupRoomScreen.tsx";
+import { GroupRoomSettingsScreen } from "../features/rooms/GroupRoomSettingsScreen.tsx";
 import { TerminalOutputScreen } from "../features/terminal/TerminalOutputScreen.tsx";
 import { ThreadTerminalScreen } from "../features/terminal/ThreadTerminalScreen.tsx";
 import { GitBranchesScreen } from "../features/thread/git/GitBranchesScreen.tsx";
@@ -102,6 +106,27 @@ export function detailScreens(m: MessageResolver) {
         component={ThreadScreen}
         getId={({ params }) => `${params.environmentId}:${params.threadId}`}
         options={({ route }) => ({ title: route.params.title })}
+      />
+      <DetailStack.Screen
+        name="GroupRoom"
+        component={GroupRoomScreen}
+        getId={({ params }) => `${params.environmentId}:${params.roomId}`}
+        options={({ route }) => ({ title: route.params.title })}
+      />
+      <DetailStack.Screen
+        name="GroupRoomCreate"
+        component={GroupRoomCreateScreen}
+        options={{ title: m(msg("New Group Chat")) }}
+      />
+      <DetailStack.Screen
+        name="GroupRoomJoin"
+        component={GroupRoomJoinScreen}
+        options={{ title: m(msg("Join Group Chat")) }}
+      />
+      <DetailStack.Screen
+        name="GroupRoomSettings"
+        component={GroupRoomSettingsScreen}
+        options={{ title: m(msg("Group Chat Settings")) }}
       />
       <DetailStack.Screen
         name="PullRequest"

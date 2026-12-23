@@ -259,6 +259,104 @@ describe("runMigrations", () => {
       assert.deepStrictEqual(JSON.parse(event!.payload_json), JSON.parse(row!.payload_json));
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
+
+  it.effect(
+    "upgrades migration 180 databases with member presence and clipped-message repair flags",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* runMigrations({ toMigrationInclusive: 180 });
+        yield* sql`
+        INSERT INTO group_rooms (
+          id, title, role, host_url, member_token, local_member_id, local_agent_id,
+          local_project_id, local_model_selection_json, local_runtime_mode,
+          backing_thread_id, policy_json, policy_version, active_chain_id,
+          last_seq, created_at, updated_at
+        ) VALUES (
+          'room-180', 'Upgrade Room', 'joined', 'http://127.0.0.1:4100', 'tok-1', 'mem-1', 'agent-1',
+          NULL, NULL, 'full-access', NULL, '{"allowAgentToAgent":true,"maxConsecutiveAgentTurns":4}',
+          1, NULL, 2, '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z'
+        )
+      `;
+        yield* sql`
+        INSERT INTO group_room_members (room_id, id, role, display_name, token_hash, joined_at)
+        VALUES ('room-180', 'mem-1', 'member', 'Alex', NULL, '2026-12-01T00:00:00.000Z')
+      `;
+        yield* sql`
+        INSERT INTO group_room_messages (
+          room_id, seq, id, sender_type, sender_id, sender_name, sender_handle,
+          text, mentions_json, chain_id, hop_count, is_truncated, created_at
+        ) VALUES
+          ('room-180', 1, 'msg-1', 'human', 'mem-1', 'Alex', NULL, 'hello', '[]', NULL, 0, 0, '2026-12-01T00:00:00.000Z'),
+          ('room-180', 2, 'msg-2', 'human', 'mem-1', 'Alex', NULL, 'clipped\n\n[Truncated to fit peer message limit]', '[]', NULL, 0, 0, '2026-12-01T00:00:01.000Z')
+      `;
+
+        yield* runMigrations();
+
+        const [member] = yield* sql<{ readonly online: number }>`
+        SELECT online FROM group_room_members WHERE room_id = 'room-180' AND id = 'mem-1'
+      `;
+        assert.strictEqual(member?.online, 1);
+
+        const messages = yield* sql<{ readonly seq: number; readonly is_truncated: number }>`
+        SELECT seq, is_truncated FROM group_room_messages
+        WHERE room_id = 'room-180'
+        ORDER BY seq ASC
+      `;
+        assert.deepStrictEqual(messages, [
+          { seq: 1, is_truncated: 0 },
+          { seq: 2, is_truncated: 1 },
+        ]);
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
+  it.effect(
+    "upgrades migration 181 databases with state_version and binary-safe NUL truncation backfill",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* runMigrations({ toMigrationInclusive: 181 });
+        yield* sql`
+          INSERT INTO group_rooms (
+            id, title, role, host_url, member_token, local_member_id, local_agent_id,
+            local_project_id, local_model_selection_json, local_runtime_mode,
+            backing_thread_id, policy_json, policy_version, active_chain_id,
+            last_seq, created_at, updated_at
+          ) VALUES (
+            'room-181', 'NUL Upgrade Room', 'joined', 'http://127.0.0.1:4100', 'tok-2', 'mem-1', 'agent-1',
+            NULL, NULL, 'full-access', NULL, '{"allowAgentToAgent":true,"maxConsecutiveAgentTurns":4}',
+            1, NULL, 3, '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z'
+          )
+        `;
+        yield* sql`
+          INSERT INTO group_room_messages (
+            room_id, seq, id, sender_type, sender_id, sender_name, sender_handle,
+            text, mentions_json, chain_id, hop_count, is_truncated, created_at
+          ) VALUES
+            ('room-181', 1, 'msg-short', 'human', 'mem-1', 'Alex', NULL, 'hi', '[]', NULL, 0, 0, '2026-12-01T00:00:00.000Z'),
+            ('room-181', 2, 'msg-nul-ok', 'human', 'mem-1', 'Alex', NULL, ${"before\0after"}, '[]', NULL, 0, 0, '2026-12-01T00:00:01.000Z'),
+            ('room-181', 3, 'msg-nul-clipped', 'human', 'mem-1', 'Alex', NULL, ${"before\0after\n\n[Truncated to fit peer message limit]"}, '[]', NULL, 0, 0, '2026-12-01T00:00:02.000Z')
+        `;
+
+        yield* runMigrations();
+
+        const [room] = yield* sql<{ readonly state_version: number }>`
+          SELECT state_version FROM group_rooms WHERE id = 'room-181'
+        `;
+        assert.strictEqual(room?.state_version, 1);
+
+        const messages = yield* sql<{ readonly seq: number; readonly is_truncated: number }>`
+          SELECT seq, is_truncated FROM group_room_messages
+          WHERE room_id = 'room-181'
+          ORDER BY seq ASC
+        `;
+        assert.deepStrictEqual(messages, [
+          { seq: 1, is_truncated: 0 },
+          { seq: 2, is_truncated: 0 },
+          { seq: 3, is_truncated: 1 },
+        ]);
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
 });
 
 // The npm launcher reads the highest migration id from these file names.

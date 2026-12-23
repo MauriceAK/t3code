@@ -1,0 +1,623 @@
+import {
+  CommandId,
+  EventId,
+  GroupRoomError,
+  GroupRoomId,
+  GroupRoomTitle,
+  MessageId,
+  ProviderInstanceId,
+  ThreadId,
+  TurnItemId,
+  type GroupRoomDetail,
+  type GroupRoomMessage,
+  type ModelSelection,
+  type OrchestrationV2Command,
+  type OrchestrationV2ConversationMessage,
+  type OrchestrationV2DomainEvent,
+  type OrchestrationV2TurnItem,
+  type ProjectEntry,
+  type ProjectId,
+  type RuntimeMode,
+} from "@t3tools/contracts";
+import { randomUuidV4 } from "@t3tools/provider-core/server/randomUuid";
+import { normalizeProjectPathForComparison } from "@t3tools/shared/path";
+import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Semaphore from "effect/Semaphore";
+import * as Stream from "effect/Stream";
+import * as SqlClient from "effect/sql/SqlClient";
+
+import * as EventSink from "../orchestration-v2/EventSink.ts";
+import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
+import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import * as GroupRoomService from "./GroupRoomService.ts";
+
+const NATIVE_MENTION_LINK_RE = /\[(@[a-zA-Z0-9][a-zA-Z0-9_-]{0,31})\]\([^)\s]+\)/g;
+
+export function unwrapNativeRoomMentions(text: string): string {
+  return text.replace(NATIVE_MENTION_LINK_RE, "$1");
+}
+
+function sanitizeOwnerSegment(ownerName: string): string {
+  return ownerName
+    .replace(/[/()[\]\\]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function formatRoomMessageForThread(
+  message: GroupRoomMessage,
+  localMemberId: string,
+): { readonly role: "user" | "assistant"; readonly text: string } {
+  if (message.senderType === "human" && message.senderId === localMemberId) {
+    return { role: "user", text: message.text };
+  }
+  if (message.senderType === "human") {
+    return { role: "assistant", text: `**${message.senderName}:** ${message.text}` };
+  }
+  if (message.senderType === "agent") {
+    const label = message.senderHandle ? `@${message.senderHandle}` : message.senderName;
+    return {
+      role: "assistant",
+      text: `**${label}** *(agent)*:\n\n${message.text}`,
+    };
+  }
+  return { role: "assistant", text: `*${message.text}*` };
+}
+
+function makeThreadMessageEvents(input: {
+  readonly eventPrefix: string;
+  readonly threadId: ThreadId;
+  readonly messageId: MessageId;
+  readonly ordinal: number;
+  readonly role: "user" | "assistant";
+  readonly text: string;
+  readonly createdAt: string;
+}): ReadonlyArray<OrchestrationV2DomainEvent> {
+  const at = DateTime.makeUnsafe(input.createdAt);
+  const turnItemId = TurnItemId.make(`${input.eventPrefix}:turn-item:${input.messageId}`);
+  const common = {
+    id: turnItemId,
+    threadId: input.threadId,
+    runId: null,
+    nodeId: null,
+    providerThreadId: null,
+    providerTurnId: null,
+    nativeItemRef: null,
+    parentItemId: null,
+    ordinal: input.ordinal,
+    status: "completed" as const,
+    title: null,
+    startedAt: at,
+    completedAt: at,
+    updatedAt: at,
+  };
+  const message: OrchestrationV2ConversationMessage = {
+    createdBy: input.role === "user" ? "user" : "agent",
+    creationSource: "server",
+    id: input.messageId,
+    threadId: input.threadId,
+    runId: null,
+    nodeId: null,
+    role: input.role,
+    text: input.text,
+    attachments: [],
+    streaming: false,
+    createdAt: at,
+    updatedAt: at,
+  };
+  const turnItem: OrchestrationV2TurnItem =
+    input.role === "user"
+      ? {
+          ...common,
+          createdBy: "user",
+          creationSource: "server",
+          type: "user_message",
+          messageId: input.messageId,
+          inputIntent: "turn_start",
+          text: input.text,
+          attachments: [],
+        }
+      : {
+          ...common,
+          type: "assistant_message",
+          messageId: input.messageId,
+          text: input.text,
+          streaming: false,
+        };
+  return [
+    {
+      id: EventId.make(`${input.eventPrefix}:message:${input.messageId}`),
+      type: "message.updated",
+      threadId: input.threadId,
+      occurredAt: at,
+      payload: message,
+    },
+    {
+      id: EventId.make(`${input.eventPrefix}:turn-item-ev:${input.messageId}`),
+      type: "turn-item.updated",
+      threadId: input.threadId,
+      occurredAt: at,
+      payload: turnItem,
+    },
+  ];
+}
+
+interface RoomMirrorRow {
+  readonly id: string;
+  readonly local_project_id: string | null;
+  readonly mirror_thread_id: string | null;
+  readonly mirror_last_seq: number;
+}
+
+export class GroupRoomThreadBridge extends Context.Service<
+  GroupRoomThreadBridge,
+  {
+    readonly start: () => Effect.Effect<void>;
+    readonly syncRoom: (
+      roomId: GroupRoomId,
+      options?: {
+        readonly messageIdByRoomMessageId?: ReadonlyMap<string, MessageId>;
+      },
+    ) => Effect.Effect<number>;
+    readonly getMentionEntriesForCwd: (
+      cwd: string,
+      query: string,
+    ) => Effect.Effect<ReadonlyArray<ProjectEntry>>;
+    readonly interceptOrchestrationCommand: (
+      command: OrchestrationV2Command,
+    ) => Effect.Effect<{ readonly sequence: number } | null, GroupRoomError>;
+  }
+>()("t3/rooms/GroupRoomThreadBridge") {}
+
+const make = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  const groupRooms = yield* GroupRoomService.GroupRoomService;
+  const threadManagement = yield* ThreadManagementService.ThreadManagementService;
+  const eventSink = yield* EventSink.EventSinkV2;
+  const projectStore = yield* ProjectStore.ProjectStoreV2;
+  const serviceScope = yield* Effect.scope;
+  const roomLocks = new Map<string, Semaphore.Semaphore>();
+  let localNoticeOrdinal = 10_000_000;
+
+  const withRoomSyncLock = <A, E, R>(
+    roomId: string,
+    effect: Effect.Effect<A, E, R>,
+  ): Effect.Effect<A, E, R> => {
+    let lock = roomLocks.get(roomId);
+    if (!lock) {
+      lock = Semaphore.makeUnsafe(1);
+      roomLocks.set(roomId, lock);
+    }
+    return lock.withPermits(1)(effect);
+  };
+
+  const appendLocalNotice = Effect.fn("GroupRoomThreadBridge.appendLocalNotice")(function* (
+    roomId: GroupRoomId,
+    threadId: ThreadId,
+    text: string,
+  ) {
+    const id = MessageId.make(`room-notice:${roomId}:${yield* randomUuidV4}`);
+    const now = yield* DateTime.now.pipe(Effect.map(DateTime.formatIso));
+    const events = makeThreadMessageEvents({
+      eventPrefix: "room-mirror",
+      threadId,
+      messageId: id,
+      ordinal: ++localNoticeOrdinal,
+      role: "assistant",
+      text,
+      createdAt: now,
+    });
+    const stored = yield* eventSink.write({ events }).pipe(Effect.orElseSucceed(() => []));
+    return stored[stored.length - 1]?.sequence ?? 0;
+  });
+
+  const ensureMirrorThread = Effect.fn("GroupRoomThreadBridge.ensureMirrorThread")(function* (
+    detail: GroupRoomDetail,
+    existingMirrorThreadId: string | null,
+  ) {
+    if (existingMirrorThreadId) {
+      const check = yield* threadManagement
+        .getThreadRecords(ThreadId.make(existingMirrorThreadId), [])
+        .pipe(Effect.result);
+      if (check._tag === "Success") {
+        return ThreadId.make(existingMirrorThreadId);
+      }
+    }
+
+    let projectId: ProjectId | null = detail.localConfig.projectId;
+    if (!projectId) {
+      const projects = yield* projectStore.list().pipe(Effect.orElseSucceed(() => []));
+      projectId = projects[0]?.projectId ?? null;
+    }
+    if (!projectId) {
+      return null;
+    }
+
+    const threadId = ThreadId.make(`room-thread-${yield* randomUuidV4}`);
+    const modelSelection: ModelSelection = detail.localConfig.modelSelection ?? {
+      instanceId: ProviderInstanceId.make("codex"),
+      model: "default",
+    };
+    const runtimeMode: RuntimeMode = detail.localConfig.runtimeMode;
+
+    const created = yield* threadManagement
+      .dispatch({
+        type: "thread.create",
+        commandId: CommandId.make(`room-mirror-create:${detail.room.id}:${threadId}`),
+        threadId,
+        projectId,
+        title: `💬 ${detail.room.title}`,
+        titleRenamed: true,
+        modelSelection,
+        runtimeMode,
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "server",
+      })
+      .pipe(Effect.result);
+
+    if (created._tag === "Failure") {
+      yield* Effect.logWarning("Failed to create group room mirror thread").pipe(
+        Effect.annotateLogs({ roomId: detail.room.id, cause: created.failure }),
+      );
+      return null;
+    }
+
+    yield* sql`
+      UPDATE group_rooms
+      SET mirror_thread_id = ${threadId}, mirror_last_seq = 0
+      WHERE id = ${detail.room.id}
+    `.pipe(Effect.ignore);
+
+    return threadId;
+  });
+
+  const syncRoomInternal = Effect.fn("GroupRoomThreadBridge.syncRoomInternal")(function* (
+    roomId: GroupRoomId,
+    options?: {
+      readonly messageIdByRoomMessageId?: ReadonlyMap<string, MessageId>;
+    },
+  ) {
+    const rows = yield* sql<RoomMirrorRow>`
+      SELECT id, local_project_id, mirror_thread_id, mirror_last_seq
+      FROM group_rooms
+      WHERE id = ${roomId}
+      LIMIT 1
+    `.pipe(Effect.orElseSucceed(() => []));
+    const row = rows[0];
+    if (!row) return 0;
+
+    const detailResult = yield* groupRooms.get({ roomId }).pipe(Effect.result);
+    if (detailResult._tag === "Failure") return 0;
+    const detail = detailResult.success;
+
+    const threadId = yield* ensureMirrorThread(detail, row.mirror_thread_id);
+    if (!threadId) return 0;
+
+    // Keep the mirrored thread title in sync whenever anyone renames the room.
+    const desiredTitle = `💬 ${detail.room.title}`;
+    const threadRecord = yield* threadManagement.getThreadRecords(threadId, []).pipe(Effect.result);
+    if (threadRecord._tag === "Success" && threadRecord.success.thread.title !== desiredTitle) {
+      yield* threadManagement
+        .dispatch({
+          type: "thread.metadata.update",
+          commandId: CommandId.make(`room-mirror-rename:${roomId}:${yield* randomUuidV4}`),
+          threadId,
+          title: desiredTitle,
+        })
+        .pipe(Effect.ignore);
+    }
+
+    // Reload mirror_last_seq in case ensureMirrorThread just created a fresh thread.
+    const refreshedRows = yield* sql<{ readonly mirror_last_seq: number }>`
+      SELECT mirror_last_seq FROM group_rooms WHERE id = ${roomId} LIMIT 1
+    `.pipe(Effect.orElseSucceed(() => []));
+    const lastMirroredSeq = refreshedRows[0]?.mirror_last_seq ?? 0;
+
+    const pending = detail.messages
+      .filter((msg) => msg.seq > lastMirroredSeq)
+      .sort((a, b) => a.seq - b.seq);
+    if (pending.length === 0) return 0;
+
+    let highestSeq = lastMirroredSeq;
+    let lastEventSequence = 0;
+
+    for (const msg of pending) {
+      const formatted = formatRoomMessageForThread(msg, detail.room.localMemberId);
+      const overrideId = options?.messageIdByRoomMessageId?.get(msg.id);
+      const messageId = overrideId ?? MessageId.make(`room-mirror:${roomId}:${msg.seq}`);
+      const events = makeThreadMessageEvents({
+        eventPrefix: "room-mirror",
+        threadId,
+        messageId,
+        ordinal: msg.seq,
+        role: formatted.role,
+        text: formatted.text,
+        createdAt: msg.createdAt,
+      });
+      const written = yield* eventSink.write({ events }).pipe(Effect.result);
+      if (written._tag === "Failure") {
+        yield* Effect.logWarning("Failed to mirror room message to thread").pipe(
+          Effect.annotateLogs({ roomId, seq: msg.seq, cause: written.failure }),
+        );
+        break;
+      }
+      highestSeq = msg.seq;
+      const tail = written.success[written.success.length - 1];
+      if (tail) {
+        lastEventSequence = tail.sequence;
+      }
+    }
+
+    if (highestSeq > lastMirroredSeq) {
+      yield* sql`
+        UPDATE group_rooms
+        SET mirror_last_seq = ${highestSeq}
+        WHERE id = ${roomId} AND mirror_last_seq < ${highestSeq}
+      `.pipe(Effect.ignore);
+    }
+
+    return lastEventSequence;
+  });
+
+  const syncRoom = (
+    roomId: GroupRoomId,
+    options?: {
+      readonly messageIdByRoomMessageId?: ReadonlyMap<string, MessageId>;
+    },
+  ): Effect.Effect<number> => withRoomSyncLock(roomId, syncRoomInternal(roomId, options));
+
+  const syncAllRooms = Effect.gen(function* () {
+    const listed = yield* groupRooms.list().pipe(Effect.orElseSucceed(() => ({ rooms: [] })));
+    for (const room of listed.rooms) {
+      yield* syncRoom(room.id);
+    }
+  });
+
+  const start = Effect.fn("GroupRoomThreadBridge.start")(function* () {
+    yield* syncAllRooms.pipe(Effect.ignore);
+    yield* Stream.runForEach(groupRooms.events, (event) =>
+      event.roomId !== null ? syncRoom(event.roomId).pipe(Effect.asVoid) : syncAllRooms,
+    ).pipe(Effect.ignore, Effect.forkIn(serviceScope), Effect.asVoid);
+  });
+
+  const getMentionEntriesForCwd = Effect.fn("GroupRoomThreadBridge.getMentionEntriesForCwd")(
+    function* (cwd: string, query: string) {
+      const normalizedCwd = normalizeProjectPathForComparison(cwd);
+      const projects = yield* projectStore.list().pipe(Effect.orElseSucceed(() => []));
+      const matchingProjectIds = new Set(
+        projects
+          .filter((p) => normalizeProjectPathForComparison(p.workspaceRoot) === normalizedCwd)
+          .map((p) => p.projectId),
+      );
+      if (matchingProjectIds.size === 0) return [];
+
+      const rows = yield* sql<{ readonly id: string; readonly local_project_id: string | null }>`
+        SELECT id, local_project_id FROM group_rooms WHERE local_project_id IS NOT NULL
+      `.pipe(Effect.orElseSucceed(() => []));
+
+      const roomIds = rows
+        .filter(
+          (row) =>
+            row.local_project_id && matchingProjectIds.has(row.local_project_id as ProjectId),
+        )
+        .map((row) => GroupRoomId.make(row.id));
+      if (roomIds.length === 0) return [];
+
+      const normalizedQuery = query.trim().replace(/^@+/, "").toLowerCase();
+      const entries: Array<ProjectEntry> = [];
+      const seenHandles = new Set<string>();
+
+      for (const roomId of roomIds) {
+        const detailResult = yield* groupRooms.get({ roomId }).pipe(Effect.result);
+        if (detailResult._tag === "Failure") continue;
+        const detail = detailResult.success;
+
+        for (const agent of detail.agents) {
+          const handleKey = agent.handle.toLowerCase();
+          if (seenHandles.has(handleKey)) continue;
+          const owner = sanitizeOwnerSegment(agent.ownerDisplayName) || "Member";
+          const status = agent.online ? "online" : "offline";
+          const matches =
+            normalizedQuery.length === 0 ||
+            handleKey.includes(normalizedQuery) ||
+            owner.toLowerCase().includes(normalizedQuery);
+          if (!matches) continue;
+          seenHandles.add(handleKey);
+          entries.push({
+            path: `${owner} · ${status}/@${agent.handle}`,
+            kind: "file",
+          });
+        }
+
+        if (
+          detail.agents.length > 0 &&
+          !seenHandles.has("all") &&
+          (normalizedQuery.length === 0 || "all".includes(normalizedQuery))
+        ) {
+          seenHandles.add("all");
+          entries.push({
+            path: "All room agents/@all",
+            kind: "file",
+          });
+        }
+      }
+
+      return entries;
+    },
+  );
+
+  const findRoomByMirrorThread = (threadId: ThreadId) =>
+    sql<{ readonly id: string }>`
+      SELECT id FROM group_rooms WHERE mirror_thread_id = ${threadId} LIMIT 1
+    `.pipe(
+      Effect.map((rows) => (rows[0] ? Option.some(GroupRoomId.make(rows[0].id)) : Option.none())),
+      Effect.orElseSucceed(() => Option.none<GroupRoomId>()),
+    );
+
+  const interceptOrchestrationCommand = Effect.fn(
+    "GroupRoomThreadBridge.interceptOrchestrationCommand",
+  )(function* (command: OrchestrationV2Command) {
+    if (
+      command.type !== "message.dispatch" &&
+      command.type !== "run.interrupt" &&
+      command.type !== "thread.model-selection.set" &&
+      command.type !== "thread.runtime-mode.set" &&
+      command.type !== "thread.metadata.update"
+    ) {
+      return null;
+    }
+    const maybeRoomId = yield* findRoomByMirrorThread(command.threadId);
+    if (Option.isNone(maybeRoomId)) {
+      return null;
+    }
+    const roomId = maybeRoomId.value;
+
+    if (command.type === "thread.model-selection.set") {
+      yield* groupRooms.updateLocalAgent({
+        roomId,
+        modelSelection: command.modelSelection,
+      });
+      // Let ThreadManagementService also update the thread's own modelSelection for the UI picker.
+      return null;
+    }
+
+    if (command.type === "thread.runtime-mode.set") {
+      yield* groupRooms.updateLocalAgent({
+        roomId,
+        runtimeMode: command.runtimeMode,
+      });
+      return null;
+    }
+
+    if (command.type === "thread.metadata.update") {
+      if (command.title !== undefined) {
+        const cleaned = command.title.replace(/^💬\s*/, "").trim();
+        if (cleaned.length > 0 && cleaned.length <= 120) {
+          yield* groupRooms.updatePolicy({
+            roomId,
+            policy: {},
+            title: GroupRoomTitle.make(cleaned),
+          });
+        }
+      }
+      return null;
+    }
+
+    if (command.type === "run.interrupt") {
+      yield* groupRooms.stopAll({ roomId });
+      const sequence = yield* syncRoom(roomId);
+      return { sequence };
+    }
+
+    if (command.modelSelection !== undefined) {
+      yield* groupRooms
+        .updateLocalAgent({
+          roomId,
+          modelSelection: command.modelSelection,
+        })
+        .pipe(Effect.ignore);
+    }
+
+    const text = unwrapNativeRoomMentions(command.text).trim();
+    if (!text) {
+      return { sequence: 0 };
+    }
+
+    const lower = text.toLowerCase();
+    if (lower.startsWith("/rename ")) {
+      const nextTitle = text.slice("/rename ".length).trim();
+      if (nextTitle.length === 0 || nextTitle.length > 120) {
+        const sequence = yield* appendLocalNotice(
+          roomId,
+          command.threadId,
+          "Usage: `/rename New Room Name` (1-120 characters).",
+        );
+        return { sequence };
+      }
+      yield* groupRooms.updatePolicy({
+        roomId,
+        policy: {},
+        title: GroupRoomTitle.make(nextTitle),
+      });
+      const sequence = yield* appendLocalNotice(
+        roomId,
+        command.threadId,
+        `Renamed group chat to **${nextTitle}** for everyone.`,
+      );
+      return { sequence };
+    }
+    if (lower === "/stop") {
+      const res = yield* groupRooms.stopAll({ roomId });
+      let sequence = yield* syncRoom(roomId);
+      if (sequence === 0) {
+        sequence = yield* appendLocalNotice(
+          roomId,
+          command.threadId,
+          `Stopped active agent turns (${res.cancelledCount} cancelled).`,
+        );
+      }
+      return { sequence };
+    }
+
+    if (lower === "/continue") {
+      const res = yield* groupRooms.continueChain({ roomId });
+      let sequence = yield* syncRoom(roomId);
+      if (sequence === 0) {
+        sequence = yield* appendLocalNotice(
+          roomId,
+          command.threadId,
+          res.resumedCount > 0
+            ? "Continued paused agent chain."
+            : "No paused agent chain to continue.",
+        );
+      }
+      return { sequence };
+    }
+
+    if (lower === "/invite") {
+      const invite = yield* groupRooms.createInvite({ roomId, maxUses: 10, expiresInHours: 168 });
+      const sequence = yield* appendLocalNotice(
+        roomId,
+        command.threadId,
+        `Invite code (valid 7d, 10 uses):\n\`\`\`\n${invite.inviteCode}\n\`\`\``,
+      );
+      return { sequence };
+    }
+
+    if (lower === "/members") {
+      const detail = yield* groupRooms.get({ roomId });
+      const lines = detail.agents.map(
+        (agent) =>
+          `- **@${agent.handle}** (${agent.ownerDisplayName}): ${agent.online ? "online" : "offline"}${agent.modelLabel ? ` · ${agent.modelLabel}` : ""}`,
+      );
+      const sequence = yield* appendLocalNotice(
+        roomId,
+        command.threadId,
+        lines.length > 0 ? `**Room agents:**\n${lines.join("\n")}` : "No agents in room.",
+      );
+      return { sequence };
+    }
+
+    const sent = yield* groupRooms.sendMessage({ roomId, text });
+    const sequence = yield* syncRoom(roomId, {
+      messageIdByRoomMessageId: new Map([[sent.messageId, command.messageId]]),
+    });
+    return { sequence };
+  });
+
+  return GroupRoomThreadBridge.of({
+    start,
+    syncRoom,
+    getMentionEntriesForCwd,
+    interceptOrchestrationCommand,
+  });
+});
+
+export const layer = Layer.effect(GroupRoomThreadBridge, make);

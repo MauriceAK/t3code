@@ -1,5 +1,8 @@
 import * as WorktreeBranchSync from "./WorktreeBranchSync.ts";
 import * as GuestShareService from "../guest/GuestShareService.ts";
+import * as GroupRoomAgentRunner from "../rooms/GroupRoomAgentRunner.ts";
+import * as GroupRoomThreadBridge from "../rooms/GroupRoomThreadBridge.ts";
+import * as GroupRoomService from "../rooms/GroupRoomService.ts";
 import * as UsageLimitRecoveryWorker from "./UsageLimitRecoveryWorker.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as Layer from "effect/Layer";
@@ -442,6 +445,25 @@ export const layer = layerCore.pipe(Layer.provideMerge(layerLeaves));
 
 export const layerScheduledTask = layerScheduledTaskProvided.pipe(Layer.provide(layerLeaves));
 
+const layerGroupRoomServiceProvided = GroupRoomService.layer.pipe(
+  Layer.provide(
+    GroupRoomAgentRunner.layerFromOrchestration.pipe(
+      Layer.provide(Layer.merge(layerThreadLaunchProvided, layerThreadManagementProvided)),
+    ),
+  ),
+);
+
+const layerGroupRoomThreadBridgeProvided = GroupRoomThreadBridge.layer.pipe(
+  Layer.provide(
+    Layer.mergeAll(
+      layerGroupRoomServiceProvided,
+      layerThreadManagementProvided,
+      layerEventSink,
+      ProjectStore.layer,
+    ),
+  ),
+);
+
 export const layerProduction = Layer.mergeAll(
   layerCommandReceiptStoreProvided,
   WorktreeBranchSync.layer.pipe(Layer.provide(layerThreadManagementProvided)),
@@ -455,6 +477,8 @@ export const layerProduction = Layer.mergeAll(
   layerSecretRequestsProvided,
   layerFeedbackStoreProvided,
   GuestShareService.layer.pipe(Layer.provide(layerOrchestratorProvided)),
+  layerGroupRoomServiceProvided,
+  layerGroupRoomThreadBridgeProvided,
   UsageLimitRecoveryWorker.layer.pipe(
     Layer.provide(Layer.merge(layerThreadManagementProvided, layerOrchestratorProvided)),
   ),

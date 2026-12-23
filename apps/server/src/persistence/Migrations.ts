@@ -511,6 +511,19 @@ const migrationEntries = [
     () => import("./Migrations/177_ProviderAutoUpdateReleases.ts"),
   ],
   [178, "ScheduledTaskCreatedFrom", () => import("./Migrations/178_ScheduledTaskCreatedFrom.ts")],
+  [179, "GroupRooms", () => import("./Migrations/179_GroupRooms.ts")],
+  [180, "GroupRoomsExtensions", () => import("./Migrations/180_GroupRoomsExtensions.ts")],
+  [
+    181,
+    "GroupRoomsPresenceAndRepair",
+    () => import("./Migrations/181_GroupRoomsPresenceAndRepair.ts"),
+  ],
+  [
+    182,
+    "GroupRoomsStateVersionAndBinaryRepair",
+    () => import("./Migrations/182_GroupRoomsStateVersionAndBinaryRepair.ts"),
+  ],
+  [183, "GroupRoomsMirrorThread", () => import("./Migrations/183_GroupRoomsMirrorThread.ts")],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);

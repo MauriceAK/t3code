@@ -1,4 +1,27 @@
 import {
+  GroupRoomContinueChainInput,
+  GroupRoomContinueChainResult,
+  GroupRoomCreateInput,
+  GroupRoomCreateInviteInput,
+  GroupRoomCreateInviteResult,
+  GroupRoomDetail,
+  GroupRoomError,
+  GroupRoomEvent,
+  GroupRoomGetInput,
+  GroupRoomJoinInput,
+  GroupRoomLeaveInput,
+  GroupRoomLeaveResult,
+  GroupRoomListResult,
+  GroupRoomRevokeMemberInput,
+  GroupRoomRevokeMemberResult,
+  GroupRoomSendMessageInput,
+  GroupRoomSendMessageResult,
+  GroupRoomStopAllInput,
+  GroupRoomStopAllResult,
+  GroupRoomUpdateLocalAgentInput,
+  GroupRoomUpdatePolicyInput,
+} from "./groupRoom.ts";
+import {
   OrchestrationV2SearchThreadError,
   OrchestrationV2SearchThreadInput,
   OrchestrationV2SearchThreadResult,
@@ -636,6 +659,19 @@ export const WS_METHODS = {
   previewReportStatus: "preview.reportStatus",
   previewStopLocalServer: "preview.stopLocalServer",
 
+  roomsList: "rooms.list",
+  roomsGet: "rooms.get",
+  roomsCreate: "rooms.create",
+  roomsCreateInvite: "rooms.createInvite",
+  roomsRevokeMember: "rooms.revokeMember",
+  roomsJoin: "rooms.join",
+  roomsSendMessage: "rooms.sendMessage",
+  roomsStopAll: "rooms.stopAll",
+  roomsContinueChain: "rooms.continueChain",
+  roomsUpdatePolicy: "rooms.updatePolicy",
+  roomsUpdateLocalAgent: "rooms.updateLocalAgent",
+  roomsLeave: "rooms.leave",
+
   deviceConfigure: "device.configure",
   deviceList: "device.list",
   deviceTestHost: "device.testHost",
@@ -815,6 +851,7 @@ export const WS_METHODS = {
   worktreeSetupCancel: "worktreeSetup.cancel",
   subscribeTerminalMetadata: "subscribeTerminalMetadata",
   subscribePreviewEvents: "subscribePreviewEvents",
+  subscribeRoomEvents: "subscribeRoomEvents",
   subscribeHtmlPreviewTheme: "subscribeHtmlPreviewTheme",
   subscribeDiscoveredLocalServers: "subscribeDiscoveredLocalServers",
   subscribeDeviceState: "subscribeDeviceState",
@@ -2289,6 +2326,85 @@ const WsSubscribePreviewEventsRpc = Rpc.make(WS_METHODS.subscribePreviewEvents, 
   stream: true,
 });
 
+const WsRoomsListRpc = Rpc.make(WS_METHODS.roomsList, {
+  payload: Schema.Struct({}),
+  success: GroupRoomListResult,
+  error: Schema.Union([GroupRoomError, EnvironmentAuthorizationError]),
+});
+
+const WsRoomsGetRpc = Rpc.make(WS_METHODS.roomsGet, {
+  payload: GroupRoomGetInput,
+  success: GroupRoomDetail,
+  error: Schema.Union([GroupRoomError, EnvironmentAuthorizationError]),
+});
+
+const WsRoomsCreateRpc = Rpc.make(WS_METHODS.roomsCreate, {
+  payload: GroupRoomCreateInput,
+  success: GroupRoomDetail,
+  error: Schema.Union([GroupRoomError, EnvironmentAuthorizationError]),
+});
+
+const WsRoomsCreateInviteRpc = Rpc.make(WS_METHODS.roomsCreateInvite, {
+  payload: GroupRoomCreateInviteInput,
+  success: GroupRoomCreateInviteResult,
+  error: Schema.Union([GroupRoomError, EnvironmentAuthorizationError]),
+});
+
+const WsRoomsRevokeMemberRpc = Rpc.make(WS_METHODS.roomsRevokeMember, {
+  payload: GroupRoomRevokeMemberInput,
+  success: GroupRoomRevokeMemberResult,
+  error: Schema.Union([GroupRoomError, EnvironmentAuthorizationError]),
+});
+
+const WsRoomsJoinRpc = Rpc.make(WS_METHODS.roomsJoin, {
+  payload: GroupRoomJoinInput,
+  success: GroupRoomDetail,
+  error: Schema.Union([GroupRoomError, EnvironmentAuthorizationError]),
+});
+
+const WsRoomsSendMessageRpc = Rpc.make(WS_METHODS.roomsSendMessage, {
+  payload: GroupRoomSendMessageInput,
+  success: GroupRoomSendMessageResult,
+  error: Schema.Union([GroupRoomError, EnvironmentAuthorizationError]),
+});
+
+const WsRoomsStopAllRpc = Rpc.make(WS_METHODS.roomsStopAll, {
+  payload: GroupRoomStopAllInput,
+  success: GroupRoomStopAllResult,
+  error: Schema.Union([GroupRoomError, EnvironmentAuthorizationError]),
+});
+
+const WsRoomsContinueChainRpc = Rpc.make(WS_METHODS.roomsContinueChain, {
+  payload: GroupRoomContinueChainInput,
+  success: GroupRoomContinueChainResult,
+  error: Schema.Union([GroupRoomError, EnvironmentAuthorizationError]),
+});
+
+const WsRoomsUpdatePolicyRpc = Rpc.make(WS_METHODS.roomsUpdatePolicy, {
+  payload: GroupRoomUpdatePolicyInput,
+  success: GroupRoomDetail,
+  error: Schema.Union([GroupRoomError, EnvironmentAuthorizationError]),
+});
+
+const WsRoomsUpdateLocalAgentRpc = Rpc.make(WS_METHODS.roomsUpdateLocalAgent, {
+  payload: GroupRoomUpdateLocalAgentInput,
+  success: GroupRoomDetail,
+  error: Schema.Union([GroupRoomError, EnvironmentAuthorizationError]),
+});
+
+const WsRoomsLeaveRpc = Rpc.make(WS_METHODS.roomsLeave, {
+  payload: GroupRoomLeaveInput,
+  success: GroupRoomLeaveResult,
+  error: Schema.Union([GroupRoomError, EnvironmentAuthorizationError]),
+});
+
+const WsSubscribeRoomEventsRpc = Rpc.make(WS_METHODS.subscribeRoomEvents, {
+  payload: Schema.Struct({}),
+  success: GroupRoomEvent,
+  error: EnvironmentAuthorizationError,
+  stream: true,
+});
+
 const WsSubscribeHtmlPreviewThemeRpc = Rpc.make(WS_METHODS.subscribeHtmlPreviewTheme, {
   payload: Schema.Struct({ threadId: ThreadId, theme: HtmlPreviewTheme }),
   success: Schema.Literal(true),
@@ -3038,6 +3154,19 @@ export const WsRpcGroup = RpcGroup.make(
   WsPreviewReportProfilesRpc,
   WsPreviewReportStatusRpc,
   WsSubscribePreviewEventsRpc,
+  WsRoomsListRpc,
+  WsRoomsGetRpc,
+  WsRoomsCreateRpc,
+  WsRoomsCreateInviteRpc,
+  WsRoomsRevokeMemberRpc,
+  WsRoomsJoinRpc,
+  WsRoomsSendMessageRpc,
+  WsRoomsStopAllRpc,
+  WsRoomsContinueChainRpc,
+  WsRoomsUpdatePolicyRpc,
+  WsRoomsUpdateLocalAgentRpc,
+  WsRoomsLeaveRpc,
+  WsSubscribeRoomEventsRpc,
   WsSubscribeHtmlPreviewThemeRpc,
   WsPreviewStopLocalServerRpc,
   WsSubscribeDiscoveredLocalServersRpc,

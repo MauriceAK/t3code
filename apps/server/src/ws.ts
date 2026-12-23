@@ -179,6 +179,8 @@ import * as WorkflowRuntime from "./workflows/WorkflowRuntime.ts";
 import * as SecretRequests from "./secrets/SecretRequests.ts";
 import * as FeedbackStore from "./feedback/FeedbackStore.ts";
 import * as GuestShareService from "./guest/GuestShareService.ts";
+import * as GroupRoomService from "./rooms/GroupRoomService.ts";
+import * as GroupRoomThreadBridge from "./rooms/GroupRoomThreadBridge.ts";
 import {
   SHELL_EVENT_BATCH_SIZE,
   applyShellStreamWireOptions,
@@ -3235,6 +3237,9 @@ export const layerOrchestrationDispatchWsRpc = (options: {
       const threadLaunch = yield* ThreadLaunchService.ThreadLaunchService;
       const startup = yield* ServerRuntimeStartup.ServerRuntimeStartup;
       const analytics = yield* AnalyticsService.AnalyticsService;
+      const groupRoomThreadBridge = yield* Effect.serviceOption(
+        GroupRoomThreadBridge.GroupRoomThreadBridge,
+      );
       const recordClientCommandAnalytics = (command: OrchestrationV2Command) => {
         const usage = commandFeatureUsage(command);
         return Effect.all(
@@ -3272,47 +3277,68 @@ export const layerOrchestrationDispatchWsRpc = (options: {
               : {}),
           }).pipe(
             Effect.andThen(
-              startup
-                .enqueueCommand(
-                  (command.type === "prepared-run.retry"
-                    ? threadLaunch.retryPreparation(command)
-                    : ThreadMessageIntake.dispatchCommand(
-                        ThreadManagementService.withCreationProvenance(command, {
-                          createdBy: "user",
-                          creationSource:
-                            ("creationSource" in command ? command.creationSource : undefined) ??
-                            "web",
-                        }),
-                        {
-                          managesProviders:
-                            currentSession.scopes.includes(AuthProvidersManageScope),
-                        },
-                      )
-                  ).pipe(
-                    Effect.provide(intakeContext),
-                    Effect.provideService(
-                      CanRememberProjectApproval,
-                      currentSession.scopes.includes(AuthSettingsWriteScope),
+              Effect.gen(function* () {
+                if (Option.isSome(groupRoomThreadBridge)) {
+                  const intercepted = yield* groupRoomThreadBridge.value
+                    .interceptOrchestrationCommand(command)
+                    .pipe(
+                      Effect.mapError(
+                        (cause) =>
+                          new OrchestrationV2DispatchCommandError({
+                            commandId: command.commandId,
+                            commandType: command.type,
+                            message: cause.detail || "Failed to send group chat room message",
+                            detail: cause.detail,
+                            cause,
+                          }),
+                      ),
+                    );
+                  if (intercepted !== null) {
+                    return intercepted;
+                  }
+                }
+                const result = yield* startup
+                  .enqueueCommand(
+                    (command.type === "prepared-run.retry"
+                      ? threadLaunch.retryPreparation(command)
+                      : ThreadMessageIntake.dispatchCommand(
+                          ThreadManagementService.withCreationProvenance(command, {
+                            createdBy: "user",
+                            creationSource:
+                              ("creationSource" in command ? command.creationSource : undefined) ??
+                              "web",
+                          }),
+                          {
+                            managesProviders:
+                              currentSession.scopes.includes(AuthProvidersManageScope),
+                          },
+                        )
+                    ).pipe(
+                      Effect.provide(intakeContext),
+                      Effect.provideService(
+                        CanRememberProjectApproval,
+                        currentSession.scopes.includes(AuthSettingsWriteScope),
+                      ),
                     ),
-                  ),
-                )
-                .pipe(
-                  Effect.tap((result) =>
-                    result.replayed ? Effect.void : recordClientCommandAnalytics(command),
-                  ),
-                  Effect.map((result) => ({ sequence: result.sequence })),
-                  Effect.mapError((cause) => {
-                    if (cause._tag === "EnvironmentAuthorizationError") return cause;
-                    const detail = userFacingDispatchErrorMessage(cause);
-                    return new OrchestrationV2DispatchCommandError({
-                      commandId: command.commandId,
-                      commandType: command.type,
-                      message: detail ?? "Failed to dispatch orchestration V2 command",
-                      ...(detail === undefined ? {} : { detail }),
-                      cause,
-                    });
-                  }),
-                ),
+                  )
+                  .pipe(
+                    Effect.tap((dispatched) =>
+                      dispatched.replayed ? Effect.void : recordClientCommandAnalytics(command),
+                    ),
+                    Effect.mapError((cause) => {
+                      if (cause._tag === "EnvironmentAuthorizationError") return cause;
+                      const detail = userFacingDispatchErrorMessage(cause);
+                      return new OrchestrationV2DispatchCommandError({
+                        commandId: command.commandId,
+                        commandType: command.type,
+                        message: detail ?? "Failed to dispatch orchestration V2 command",
+                        ...(detail === undefined ? {} : { detail }),
+                        cause,
+                      });
+                    }),
+                  );
+                return { sequence: result.sequence };
+              }),
             ),
           ),
       });
@@ -3458,6 +3484,10 @@ const layerWsRpc = (
         const secretRequests = yield* SecretRequests.SecretRequests;
         const feedbackStore = yield* FeedbackStore.FeedbackStore;
         const guestShares = yield* GuestShareService.GuestShareService;
+        const groupRooms = yield* GroupRoomService.GroupRoomService;
+        const groupRoomThreadBridge = yield* Effect.serviceOption(
+          GroupRoomThreadBridge.GroupRoomThreadBridge,
+        );
         const pullRequests = yield* PullRequestService.PullRequestService;
         const issues = yield* IssueService.IssueService;
         const threadIssues = yield* ThreadIssueService.ThreadIssueService;
@@ -4685,19 +4715,41 @@ const layerWsRpc = (
                   .pipe(Effect.ignore, Effect.andThen(refreshStatusForCwd(input.cwd))),
               ),
             ),
-          [WS_METHODS.projectsSearchEntries]: (input) =>
-            workspaceEntries.search(input).pipe(
-              Effect.mapError(
-                (cause) =>
-                  new ProjectSearchEntriesError({
-                    cwd: input.cwd,
-                    queryLength: input.query.length,
-                    limit: input.limit,
-                    ...projectEntriesFailureContext(cause),
-                    cause,
-                  }),
-              ),
-            ),
+          [WS_METHODS.projectsSearchEntries]: Effect.fn("Ws.projectsSearchEntries")(
+            function* (input) {
+              return yield* Effect.gen(function* () {
+                const result = yield* workspaceEntries.search(input);
+                if (
+                  Option.isNone(groupRoomThreadBridge) ||
+                  input.imageOnly === true ||
+                  input.kind === "directory"
+                ) {
+                  return result;
+                }
+                const roomEntries = yield* groupRoomThreadBridge.value.getMentionEntriesForCwd(
+                  input.cwd,
+                  input.query,
+                );
+                if (roomEntries.length === 0) return result;
+                const merged = [...roomEntries, ...result.entries];
+                return {
+                  entries: merged.slice(0, input.limit),
+                  truncated: result.truncated || merged.length > input.limit,
+                };
+              }).pipe(
+                Effect.mapError(
+                  (cause) =>
+                    new ProjectSearchEntriesError({
+                      cwd: input.cwd,
+                      queryLength: input.query.length,
+                      limit: input.limit,
+                      ...projectEntriesFailureContext(cause),
+                      cause,
+                    }),
+                ),
+              );
+            },
+          ),
           [WS_METHODS.projectsSearchContents]: (input) =>
             workspaceEntries.searchContents(input).pipe(
               Effect.mapError(
@@ -5050,6 +5102,19 @@ const layerWsRpc = (
           [WS_METHODS.previewReportProfiles]: (input) => reportProfiles(input),
           [WS_METHODS.previewReportStatus]: (input) => previewManager.reportStatus(input),
           [WS_METHODS.subscribePreviewEvents]: (_input) => previewManager.events,
+          [WS_METHODS.roomsList]: (_input) => groupRooms.list(),
+          [WS_METHODS.roomsGet]: (input) => groupRooms.get(input),
+          [WS_METHODS.roomsCreate]: (input) => groupRooms.create(input),
+          [WS_METHODS.roomsCreateInvite]: (input) => groupRooms.createInvite(input),
+          [WS_METHODS.roomsRevokeMember]: (input) => groupRooms.revokeMember(input),
+          [WS_METHODS.roomsJoin]: (input) => groupRooms.join(input),
+          [WS_METHODS.roomsSendMessage]: (input) => groupRooms.sendMessage(input),
+          [WS_METHODS.roomsStopAll]: (input) => groupRooms.stopAll(input),
+          [WS_METHODS.roomsContinueChain]: (input) => groupRooms.continueChain(input),
+          [WS_METHODS.roomsUpdatePolicy]: (input) => groupRooms.updatePolicy(input),
+          [WS_METHODS.roomsUpdateLocalAgent]: (input) => groupRooms.updateLocalAgent(input),
+          [WS_METHODS.roomsLeave]: (input) => groupRooms.leave(input),
+          [WS_METHODS.subscribeRoomEvents]: (_input) => groupRooms.events,
           [WS_METHODS.subscribeHtmlPreviewTheme]: ({ threadId, theme }) =>
             threadViewers.watchPreviewTheme(threadId, theme),
           [WS_METHODS.deviceConfigure]: (input) => deviceService.configure(input),

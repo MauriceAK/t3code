@@ -1,5 +1,6 @@
 import { foldSearchText } from "@t3tools/shared/path";
 import { useAtomValue } from "@effect/atom-react";
+import { sortGroupRooms, type GroupRoomListEntry } from "@t3tools/client-runtime/state/groupRooms";
 import type {
   EnvironmentProject,
   EnvironmentThreadShell,
@@ -79,6 +80,7 @@ import {
   THREAD_JUMP_KEYBINDING_COMMANDS,
 } from "@t3tools/contracts";
 import { foldSearchQuery, rankMessageMatches } from "@t3tools/shared/paletteSearch";
+import { AsyncResult } from "effect/reactivity";
 import { msg } from "gt-i18n";
 import {
   useCallback,
@@ -120,6 +122,7 @@ import {
   pendingTasksAtom,
   selectNewChatProject,
 } from "../../state/newChat.ts";
+import { groupRoomsEnvironment } from "../../state/groupRooms.ts";
 import { readNewThreadProject } from "../../state/newThreadProject.ts";
 import {
   showMoreOlderSettled,
@@ -202,6 +205,14 @@ import {
 } from "./ThreadListRow.tsx";
 import { useBottomInset, useListBottomPadding } from "../../ui/bottomInsets.ts";
 import { useSafeArea } from "../../ui/safeArea.ts";
+import {
+  GroupRoomRow,
+  groupRoomRowsEqual,
+  GroupRoomsHeader,
+  groupRoomsHeaderEqual,
+  type GroupRoomRowData,
+  type GroupRoomsHeaderData,
+} from "../rooms/GroupRoomRow.tsx";
 
 type ShelfKind = "working" | "snoozed" | "settled";
 
@@ -216,6 +227,8 @@ const NO_HARDWARE_COMMANDS: ReadonlyArray<HardwareKeyboardCommand> = [];
 type Rows = {
   shelfGap: null;
   chips: { readonly groups: ReadonlyArray<FilterGroup | ChipButton> };
+  groupRoomsHeader: GroupRoomsHeaderData;
+  groupRoom: GroupRoomRowData;
   group: Parameters<typeof ThreadGroupHeader>[0] & { readonly sidebarPane: boolean };
   thread: ThreadRowData;
   threadGroup: ThreadRowData;
@@ -269,6 +282,8 @@ const SHELF_PREFERENCE = {
 const chatRenderers: ListRenderers<Rows> = {
   shelfGap: ({ item }) => <View layout={{ height: item.height }} />,
   chips: ({ item }) => <MenuChips groups={item.data.groups} inset={20} />,
+  groupRoomsHeader: ({ item }) => <GroupRoomsHeader {...item.data} />,
+  groupRoom: ({ item }) => <GroupRoomRow {...item.data} />,
   group: ({ item }) => <ThreadGroupHeader {...item.data} />,
   thread: ({ item }) => <ThreadListRow {...item.data} />,
   threadGroup: ({ item }) => <ThreadListRow {...item.data} />,
@@ -359,6 +374,8 @@ function measureChatRows(
   const renderers: ListRenderers<Rows> = {
     ...chatRenderers,
     chips: measured("chips"),
+    groupRoomsHeader: measured("groupRoomsHeader"),
+    groupRoom: measured("groupRoom"),
     group: measured("group"),
     thread: measured("thread"),
     threadGroup: measured("threadGroup"),
@@ -394,6 +411,8 @@ function threadRowCellType(
 const rowContent: NonNullable<ListDataSourceConfig<Rows>["isContentEqualByType"]> = {
   shelfGap: () => true,
   chips: (left, right) => left.key === right.key,
+  groupRoomsHeader: (left, right) => groupRoomsHeaderEqual(left.data, right.data),
+  groupRoom: (left, right) => groupRoomRowsEqual(left.data, right.data),
   group: (left, right) =>
     threadGroupHeadingsEqual(left.data.heading, right.data.heading) &&
     left.data.sharedWakeLabelText === right.data.sharedWakeLabelText &&
@@ -648,6 +667,13 @@ function ChatsContent() {
     typeof selectedSplitDetail.params.threadId === "string"
       ? `${selectedSplitDetail.params.environmentId}:${selectedSplitDetail.params.threadId}`
       : null;
+  const openSplitRoomKey =
+    splitRole === "sidebar" &&
+    selectedSplitDetail?.name === "GroupRoom" &&
+    typeof selectedSplitDetail.params.environmentId === "string" &&
+    typeof selectedSplitDetail.params.roomId === "string"
+      ? `${selectedSplitDetail.params.environmentId}:${selectedSplitDetail.params.roomId}`
+      : null;
   const selectedThreadKey = useSidebarRowThreadKey(openSplitThreadKey);
   const [query, setQuery] = useState("");
   const searchQuery = query.trim();
@@ -793,6 +819,66 @@ function ChatsContent() {
     () => new Map(environments.map((entry) => [entry.environmentId, entry.environmentLabel])),
     [environments],
   );
+  const roomEnvironmentIdsKey = useMemo(
+    () => JSON.stringify(searchEnvironmentIds),
+    [searchEnvironmentIds],
+  );
+  const groupRoomsResults = useAtomValueWhileVisible(
+    groupRoomsEnvironment.listAcross(roomEnvironmentIdsKey),
+    focused,
+  );
+  const groupRooms = useMemo<ReadonlyArray<GroupRoomListEntry>>(() => {
+    const entries: Array<GroupRoomListEntry> = [];
+    const foldedQuery = foldSearchText(searchQuery);
+    for (const { environmentId, result } of groupRoomsResults) {
+      const data = AsyncResult.getOrElse(result, () => null);
+      if (data === null) continue;
+      const environmentLabel = labelByEnvironmentId.get(environmentId) ?? null;
+      for (const room of data.rooms) {
+        if (
+          foldedQuery !== "" &&
+          !foldSearchText(room.title).includes(foldedQuery) &&
+          !foldSearchText(room.localAgentHandle).includes(foldedQuery) &&
+          !foldSearchText(room.lastMessagePreview ?? "").includes(foldedQuery)
+        ) {
+          continue;
+        }
+        entries.push({ environmentId, environmentLabel, room });
+      }
+    }
+    return sortGroupRooms(entries);
+  }, [groupRoomsResults, labelByEnvironmentId, searchQuery]);
+  const targetRoomEnvironmentId =
+    environmentFilter !== "all" &&
+    connectedEnvironments.some((environment) => environment.environmentId === environmentFilter)
+      ? environmentFilter
+      : connectedEnvironments[0]?.environmentId;
+  const openGroupRoom = useCallback(
+    (entry: GroupRoomListEntry) => {
+      selectSplitDetail<DetailRoutes, "GroupRoom">(stackNavigation, splitRole, "GroupRoom", {
+        environmentId: entry.environmentId,
+        roomId: entry.room.id,
+        title: entry.room.title,
+      });
+    },
+    [stackNavigation, splitRole],
+  );
+  const openCreateGroupRoom = useCallback(() => {
+    stackNavigation.push(
+      "GroupRoomCreate",
+      targetRoomEnvironmentId === undefined
+        ? undefined
+        : { environmentId: targetRoomEnvironmentId },
+    );
+  }, [stackNavigation, targetRoomEnvironmentId]);
+  const openJoinGroupRoom = useCallback(() => {
+    stackNavigation.push(
+      "GroupRoomJoin",
+      targetRoomEnvironmentId === undefined
+        ? undefined
+        : { environmentId: targetRoomEnvironmentId },
+    );
+  }, [stackNavigation, targetRoomEnvironmentId]);
   const projectByKey = useMemo(
     () => new Map(projects.map((project) => [`${project.environmentId}:${project.id}`, project])),
     [projects],
@@ -1424,6 +1510,7 @@ function ChatsContent() {
     [rows, renderers, horizontalInsets.left, horizontalInsets.right, listBottomPadding],
   );
 
+  const emptyState = deriveHomeEmptyState(workspaceState, projects.length, m);
   const hasAnyThreads =
     threads.some((thread) => thread.archivedAt === null) ||
     allPendingTasks.length > 0 ||
@@ -1432,6 +1519,13 @@ function ChatsContent() {
       (projects.some((project) => project.pinnedAt != null && project.archivedAt == null) ||
         projectScope !== null ||
         (layout.projectFolders?.length ?? 0) > 0));
+  const showChatsList =
+    hasAnyThreads ||
+    groupRooms.length > 0 ||
+    (connectedEnvironments.length > 0 && !emptyState.loading && !emptyState.showsAddEnvironment);
+  const canCreateOrJoinRoom = connectedEnvironments.length > 0;
+  const showGroupRoomsSection =
+    projectFilter === "all" && (groupRooms.length > 0 || (canCreateOrJoinRoom && !searching));
   const preferredFolderProjectRef = useMemo(() => {
     if (selectedThreadKey === null) return null;
     const thread = threads.find(
@@ -1447,7 +1541,7 @@ function ChatsContent() {
   // hands rows known at mount to the list in the commit that mounts it; the list applies them in
   // a microtask, so they draw in the same frame instead of a scheduler turn later.
   useLayoutEffect(() => {
-    if (!focused || !hasAnyThreads) return;
+    if (!focused || !showChatsList) return;
     // Android keeps Environment/Project filters in the header's funnel menu like apps/mobile.
     const shownChips = Platform.OS === "android" ? [] : rowChips;
     const chips =
@@ -1460,6 +1554,32 @@ function ChatsContent() {
             },
           ]
         : [];
+    const groupRoomRows: ListItem<Rows>[] = showGroupRoomsSection
+      ? [
+          {
+            type: "groupRoomsHeader",
+            key: "group-rooms-header",
+            data: {
+              count: groupRooms.length,
+              canCreateOrJoin: canCreateOrJoinRoom,
+              sidebarPane: inSidebar,
+              onJoin: openJoinGroupRoom,
+              onNew: openCreateGroupRoom,
+            },
+          },
+          ...groupRooms.map((entry): ListItem<Rows, "groupRoom"> => ({
+            type: "groupRoom",
+            key: `room:${entry.environmentId}:${entry.room.id}`,
+            data: {
+              entry,
+              showEnvironmentLabel: environmentCount > 1,
+              selected: openSplitRoomKey === `${entry.environmentId}:${entry.room.id}`,
+              sidebarPane: inSidebar,
+              onPress: () => openGroupRoom(entry),
+            },
+          })),
+        ]
+      : [];
     const listRows: ListItem<Rows>[] = [];
     let includesThread = false;
     for (const entry of items) {
@@ -1570,7 +1690,7 @@ function ChatsContent() {
         });
       }
     }
-    if (listRows.length === 0)
+    if (listRows.length === 0 && (groupRooms.length === 0 || searching || projectFilter !== "all"))
       listRows.push({
         type: "empty",
         key: "empty",
@@ -1588,7 +1708,7 @@ function ChatsContent() {
         },
       });
     }
-    const next: ListItem<Rows>[] = [...chips, ...listRows];
+    const next: ListItem<Rows>[] = [...chips, ...groupRoomRows, ...listRows];
     if (gap > 0) {
       const firstShelf = next.findIndex((row) => row.type === "shelf");
       if (firstShelf >= 0) {
@@ -1619,7 +1739,16 @@ function ChatsContent() {
     submit();
   }, [
     focused,
-    hasAnyThreads,
+    showChatsList,
+    showGroupRoomsSection,
+    groupRooms,
+    canCreateOrJoinRoom,
+    openJoinGroupRoom,
+    openCreateGroupRoom,
+    openGroupRoom,
+    openSplitRoomKey,
+    searching,
+    projectFilter,
     environmentCount,
     rowChipsKey,
     rowChips,
@@ -1666,7 +1795,6 @@ function ChatsContent() {
     openAppLink({ kind: "settings", screen: { name: "Environments" } });
   const openAddEnvironment = () =>
     openAppLink({ kind: "settings", screen: { name: "AddEnvironment" } });
-  const emptyState = deriveHomeEmptyState(workspaceState, projects.length, m);
 
   useHardwareKeyboardCommand(THREAD_JUMP_KEYBINDING_COMMANDS, (command) => {
     if (deletingSelection) return false;
@@ -1840,7 +1968,7 @@ function ChatsContent() {
           : {})}
         railCompose
       />
-      {hasAnyThreads ? (
+      {showChatsList ? (
         chatsList
       ) : (
         <HomeEmptyState

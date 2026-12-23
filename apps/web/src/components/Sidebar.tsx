@@ -278,6 +278,7 @@ import { isSidebarUtilityPage } from "./sidebar/mainAppLocation";
 import { onNavigationBlocked } from "../lib/navigationBlockers";
 import { restoreFocusOnThreadReenter } from "../lib/terminalFocus";
 import { SidebarThreadHeader } from "./sidebar/SidebarThreadHeader";
+import { SidebarGroupRoomsSection } from "./rooms/SidebarGroupRoomsSection";
 import { SidebarProjectScopeMenu } from "./sidebar/SidebarProjectScopeMenu";
 import {
   composerDraftHasUserContent,
@@ -3835,6 +3836,19 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         }
       >
         <SidebarGroup className="flex-1" role="presentation">
+          {!isSearchingThreads ? (
+            <SidebarGroupRoomsSection
+              defaultEnvironmentId={
+                routeThreadRef?.environmentId ??
+                chosenProjectGroups[0]?.environmentId ??
+                primaryEnvironmentId
+              }
+              environmentOptions={connectedEnvironmentIds.map((id) => ({
+                id,
+                label: environmentLabelById.get(id) ?? id,
+              }))}
+            />
+          ) : null}
           {showRecentSearches ? (
             <>
               <SidebarRecentSearches

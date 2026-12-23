@@ -4,6 +4,7 @@ import type { DefaultBranchConfirmableAction } from "@t3tools/client-runtime/sta
 import type {
   AssetResource,
   EnvironmentId,
+  GroupRoomId,
   MessageId,
   ProjectId,
   PullRequestActor,
@@ -70,6 +71,17 @@ export type DetailRoutes = AddProjectRoutes & {
     readonly threadId: ThreadId;
     readonly title: string;
     readonly subtitle: string;
+  };
+  GroupRoom: {
+    readonly environmentId: EnvironmentId;
+    readonly roomId: GroupRoomId;
+    readonly title: string;
+  };
+  GroupRoomCreate: { readonly environmentId?: EnvironmentId } | undefined;
+  GroupRoomJoin: { readonly environmentId?: EnvironmentId } | undefined;
+  GroupRoomSettings: {
+    readonly environmentId: EnvironmentId;
+    readonly roomId: GroupRoomId;
   };
   PullRequest: {
     readonly environmentId: EnvironmentId;
