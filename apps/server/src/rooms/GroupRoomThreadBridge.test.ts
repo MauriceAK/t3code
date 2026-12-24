@@ -10,11 +10,13 @@ import {
 } from "@t3tools/contracts";
 
 import {
+  formatAgentHeaderPill,
   formatRoomMessageForThread,
   makeLiveProgressEvents,
   makeThreadMessageEvents,
   unwrapNativeRoomMentions,
 } from "./GroupRoomThreadBridge.ts";
+import { resolveModelSelectionFromProviders } from "./roomModelResolver.ts";
 
 describe("GroupRoomThreadBridge helpers", () => {
   it("unwraps native iOS/web composer file-link chips back to @handles", () => {
@@ -76,7 +78,10 @@ describe("GroupRoomThreadBridge helpers", () => {
         },
         "me",
       ),
-    ).toEqual({ role: "assistant", text: "`@alex-agent`\n\nOn it." });
+    ).toEqual({
+      role: "assistant",
+      text: `${formatAgentHeaderPill("@alex-agent")}\n\nOn it.`,
+    });
 
     expect(
       formatRoomMessageForThread(
@@ -218,5 +223,82 @@ describe("GroupRoomThreadBridge helpers", () => {
       expect(doneRun.payload.status).toBe("completed");
       expect(doneRun.payload.completedAt).toBeNull();
     }
+  });
+
+  it("resolves fuzzy /model queries against ready providers", () => {
+    const providers = [
+      {
+        instanceId: ProviderInstanceId.make("antigravity-local"),
+        driver: "acpRegistry",
+        displayName: "Antigravity",
+        enabled: true,
+        installed: true,
+        version: null,
+        status: "ready",
+        auth: { status: "authenticated" },
+        checkedAt: IsoDateTime.make("2026-12-24T00:00:00.000Z"),
+        models: [
+          {
+            slug: "gemini-4-neon",
+            name: "Gemini 4 Neon",
+            shortName: "Neon",
+            isCustom: false,
+            isDefault: true,
+            capabilities: null,
+          },
+          {
+            slug: "gemini-4-helium",
+            name: "Gemini 4 Helium",
+            isCustom: false,
+            capabilities: null,
+          },
+        ],
+        slashCommands: [],
+        skills: [],
+      },
+      {
+        instanceId: ProviderInstanceId.make("claudeAgent"),
+        driver: "claudeAgent",
+        displayName: "Claude",
+        enabled: true,
+        installed: true,
+        version: null,
+        status: "ready",
+        auth: { status: "authenticated" },
+        checkedAt: IsoDateTime.make("2026-12-24T00:00:00.000Z"),
+        models: [
+          {
+            slug: "claude-opus-4-6",
+            name: "Claude Opus 4.6",
+            isCustom: false,
+            capabilities: null,
+          },
+          {
+            slug: "claude-sonnet-4-6",
+            name: "Claude Sonnet 4.6",
+            isCustom: false,
+            capabilities: null,
+          },
+        ],
+        slashCommands: [],
+        skills: [],
+      },
+    ] as const;
+
+    expect(resolveModelSelectionFromProviders(providers as never, "neon")?.selection).toEqual({
+      instanceId: "antigravity-local",
+      model: "gemini-4-neon",
+    });
+    expect(resolveModelSelectionFromProviders(providers as never, "opus")?.selection).toEqual({
+      instanceId: "claudeAgent",
+      model: "claude-opus-4-6",
+    });
+    expect(
+      resolveModelSelectionFromProviders(providers as never, "antigravity")?.selection,
+    ).toEqual({
+      instanceId: "antigravity-local",
+      model: "gemini-4-neon",
+    });
+    expect(resolveModelSelectionFromProviders(providers as never, "nonexistent-xyz")).toBeNull();
   });
 });

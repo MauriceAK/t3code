@@ -48,6 +48,7 @@ import * as ServerConfig from "../config.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as GroupRoomService from "./GroupRoomService.ts";
 import {
   materializeRoomImageForThread,
@@ -55,6 +56,7 @@ import {
   ROOM_MEDIA_MAX_BYTES,
   ROOM_MEDIA_MAX_PER_MESSAGE,
 } from "./roomMedia.ts";
+import { formatAvailableModelsSummary } from "./roomModelResolver.ts";
 
 const NATIVE_MENTION_LINK_RE = /\[(@[a-zA-Z0-9][a-zA-Z0-9_-]{0,31})\]\([^)\s]+\)/g;
 
@@ -100,6 +102,10 @@ function sanitizeOwnerSegment(ownerName: string): string {
     .trim();
 }
 
+export function formatAgentHeaderPill(label: string): string {
+  return `[${label}](file:///agents/${encodeURIComponent(label)})`;
+}
+
 export function formatRoomMessageForThread(
   message: GroupRoomMessage,
   localMemberId: string,
@@ -134,7 +140,7 @@ export function formatRoomMessageForThread(
     const label = message.senderHandle ? `@${message.senderHandle}` : message.senderName;
     return {
       role: "assistant",
-      text: `\`${label}\`\n\n${message.text}`,
+      text: `${formatAgentHeaderPill(label)}\n\n${message.text}`,
     };
   }
   return { role: "assistant", text: `*${message.text}*` };
@@ -386,6 +392,7 @@ const make = Effect.gen(function* () {
   const eventSink = yield* EventSink.EventSinkV2;
   const projectStore = yield* ProjectStore.ProjectStoreV2;
   const serverConfigOpt = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+  const providerRegistryOpt = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
   const attachmentsDir = Option.isSome(serverConfigOpt)
     ? serverConfigOpt.value.attachmentsDir
     : null;
@@ -697,7 +704,7 @@ const make = Effect.gen(function* () {
           ? ""
           : msg.senderType === "human"
             ? `**${msg.senderName}:**`
-            : `\`@${msg.senderHandle ?? msg.senderName}\``
+            : formatAgentHeaderPill(`@${msg.senderHandle ?? msg.senderName}`)
         : formatted.text;
       const guestContext: OrchestrationMessageContext | undefined =
         formatted.guestContext && formatted.guestContext.guest
@@ -1125,6 +1132,50 @@ const make = Effect.gen(function* () {
           ? "Reasoning text sharing is now **ON** for your agent in this room (status labels + thinking text)."
           : "Reasoning text sharing is now **OFF** for your agent in this room (status labels only, e.g. Running command...).",
       );
+      return { sequence };
+    }
+    if (lower === "/model" || lower.startsWith("/model ")) {
+      const rawArgs = text.slice("/model".length).trim();
+      if (rawArgs.length === 0) {
+        const detail = yield* groupRooms.get({ roomId });
+        const providers = Option.isSome(providerRegistryOpt)
+          ? yield* providerRegistryOpt.value.getProviders
+          : [];
+        const agentLines = detail.agents.map(
+          (a) =>
+            `- **@${a.handle}** (${a.ownerDisplayName}): ${a.modelLabel ?? "default"} · ${a.online ? "online" : "offline"}`,
+        );
+        const sequence = yield* appendLocalNotice(
+          roomId,
+          command.threadId,
+          `**Room agents:**\n${agentLines.join("\n")}\n\n**Your local models:**\n${formatAvailableModelsSummary(providers)}\n\nUsage: \`/model <name>\` (your agent) or \`/model @handle <name>\` (any agent).`,
+        );
+        return { sequence };
+      }
+      let targetHandle: string | null = null;
+      let modelQuery = rawArgs;
+      const mentionMatch = /^@([a-zA-Z0-9][a-zA-Z0-9_-]{0,31})\s+(.+)$/.exec(rawArgs);
+      if (mentionMatch) {
+        targetHandle = mentionMatch[1] ?? null;
+        modelQuery = (mentionMatch[2] ?? "").trim();
+      }
+      const res = yield* groupRooms.requestAgentModelChange({
+        roomId,
+        ...(targetHandle ? { agentHandle: targetHandle } : {}),
+        modelQuery,
+      });
+      if (res.applied && res.modelSelection) {
+        yield* threadManagement
+          .dispatch({
+            type: "thread.model-selection.set",
+            commandId: CommandId.make(`room-mirror-model:${roomId}:${yield* randomUuidV4}`),
+            threadId: command.threadId,
+            modelSelection: res.modelSelection,
+          })
+          .pipe(Effect.ignore);
+      }
+      yield* syncRoom(roomId);
+      const sequence = yield* appendLocalNotice(roomId, command.threadId, res.message);
       return { sequence };
     }
     if (lower === "/fuse" || lower.startsWith("/fuse ")) {

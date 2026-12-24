@@ -73,6 +73,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import { base64UrlDecodeUtf8, base64UrlEncode } from "../auth/utils.ts";
 import * as ServerConfig from "../config.ts";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as GroupRoomAgentRunner from "./GroupRoomAgentRunner.ts";
 import {
   fallbackRoomMediaRoot,
@@ -83,6 +84,10 @@ import {
   saveRoomMediaFile,
   type RoomRawImage,
 } from "./roomMedia.ts";
+import {
+  formatAvailableModelsSummary,
+  resolveModelSelectionFromProviders,
+} from "./roomModelResolver.ts";
 import { buildRoomAgentPrompt, normalizeAgentHandle, routeRoomMessage } from "./roomRouter.ts";
 
 const PEER_QUEUE_CAPACITY = 64;
@@ -831,6 +836,20 @@ export class GroupRoomService extends Context.Service<
     readonly updateLocalAgent: (
       input: GroupRoomUpdateLocalAgentInput,
     ) => Effect.Effect<GroupRoomDetail, GroupRoomError>;
+    readonly requestAgentModelChange: (input: {
+      readonly roomId: GroupRoomId;
+      readonly agentHandle?: string | null;
+      readonly modelQuery: string;
+    }) => Effect.Effect<
+      {
+        readonly ok: true;
+        readonly applied: boolean;
+        readonly modelSelection: ModelSelection | null;
+        readonly modelLabel: string | null;
+        readonly message: string;
+      },
+      GroupRoomError
+    >;
     readonly leave: (
       input: GroupRoomLeaveInput,
     ) => Effect.Effect<GroupRoomLeaveResult, GroupRoomError>;
@@ -884,10 +903,16 @@ const make = Effect.gen(function* () {
   const agentRunner = yield* GroupRoomAgentRunner.GroupRoomAgentRunner;
   const serviceScope = yield* Scope.Scope;
   const serverConfigOpt = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+  const providerRegistryOpt = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
   const mediaAttachmentsDir =
     serverConfigOpt._tag === "Some"
       ? serverConfigOpt.value.attachmentsDir
       : fallbackRoomMediaRoot();
+
+  const getLocalProviders = () =>
+    providerRegistryOpt._tag === "Some"
+      ? providerRegistryOpt.value.getProviders
+      : Effect.succeed([] as const);
 
   const uiPubSub = yield* PubSub.unbounded<GroupRoomEvent>();
 
@@ -4035,6 +4060,32 @@ const make = Effect.gen(function* () {
         roomId: boundRoomId,
         progress: frame.progress,
       });
+    } else if (frame.type === "set_agent_model") {
+      if (frame.roomId !== boundRoomId) return { status: "ok" };
+      const currentRoom = yield* loadRoomRow(boundRoomId).pipe(Effect.result);
+      if (currentRoom._tag === "Failure") {
+        return { status: currentRoom.failure.reason === "not_found" ? "ok" : "resync" };
+      }
+      if (currentRoom.success.member_token !== boundMemberToken) {
+        return { status: "ok" };
+      }
+      const localAgents = yield* sql<{ readonly handle: string }>`
+        SELECT handle FROM group_room_agents
+        WHERE room_id = ${boundRoomId} AND id = ${currentRoom.success.local_agent_id}
+        LIMIT 1
+      `.pipe(Effect.orElseSucceed(() => []));
+      const localHandle = localAgents[0]?.handle;
+      if (!localHandle || localHandle.toLowerCase() !== frame.agentHandle.toLowerCase()) {
+        return { status: "ok" };
+      }
+      const providers = yield* getLocalProviders();
+      const matched = resolveModelSelectionFromProviders(providers, frame.modelQuery);
+      if (matched) {
+        yield* updateLocalAgent({
+          roomId: boundRoomId,
+          modelSelection: matched.selection,
+        }).pipe(Effect.ignore);
+      }
     }
     return { status: "ok" };
   });
@@ -5541,11 +5592,28 @@ const make = Effect.gen(function* () {
             }
             const nextModelLabel =
               requestedModelLabel !== undefined ? requestedModelLabel : agent.model_label;
+            const modelChanged =
+              requestedModelLabel !== undefined &&
+              requestedModelLabel !== null &&
+              requestedModelLabel !== agent.model_label;
             yield* sql`
               UPDATE group_room_agents
               SET handle = ${nextHandle}, model_label = ${nextModelLabel}
               WHERE room_id = ${roomId} AND id = ${agent.id}
             `.pipe(sqlError("Failed to update member agent."));
+            if (modelChanged && nextModelLabel !== null) {
+              yield* appendMessageOnHost({
+                roomId,
+                senderType: "system",
+                senderId: "system",
+                senderName: "System",
+                senderHandle: null,
+                text: `@${nextHandle} switched model to ${nextModelLabel}.`,
+                mentions: [],
+                chainId: null,
+                hopCount: 0,
+              });
+            }
             yield* sql`
               UPDATE group_rooms
               SET state_version = state_version + 1, updated_at = ${yield* nowIso}
@@ -5556,6 +5624,75 @@ const make = Effect.gen(function* () {
         ),
       );
       yield* broadcastRoomDelta(roomId, beforeSeq);
+      return { ok: true as const };
+    }
+    if (request.kind === "set_agent_model") {
+      const targetHandle = normalizeAgentHandle(request.agentHandle);
+      if (!targetHandle) {
+        return yield* new GroupRoomError({
+          reason: "invalid_handle",
+          detail: "Invalid agent handle.",
+        });
+      }
+      const lookup = yield* withRoomLock(
+        roomId,
+        Effect.gen(function* () {
+          const { member } = yield* authenticatePeerToken(roomId, input.memberToken);
+          const room = yield* loadRoomRow(roomId);
+          const agents = yield* sql<AgentRow>`
+            SELECT * FROM group_room_agents
+            WHERE room_id = ${roomId} AND lower(handle) = ${targetHandle}
+            LIMIT 1
+          `.pipe(sqlError("Failed to find target room agent."));
+          return { member, room, agent: agents[0] ?? null };
+        }),
+      );
+      if (!lookup.agent) {
+        return yield* new GroupRoomError({
+          reason: "not_found",
+          detail: `Agent @${targetHandle} not found in this room.`,
+        });
+      }
+      if (lookup.agent.owner_member_id === lookup.room.local_member_id) {
+        const providers = yield* getLocalProviders();
+        const matched = resolveModelSelectionFromProviders(providers, request.modelQuery);
+        if (matched) {
+          yield* updateLocalAgent({
+            roomId,
+            modelSelection: matched.selection,
+          }).pipe(Effect.ignore);
+          const beforeSeq = yield* withRoomLock(
+            roomId,
+            inTransaction(
+              "Failed to record host model switch notice.",
+              Effect.gen(function* () {
+                const roomBefore = yield* loadRoomRow(roomId);
+                yield* appendMessageOnHost({
+                  roomId,
+                  senderType: "system",
+                  senderId: "system",
+                  senderName: "System",
+                  senderHandle: null,
+                  text: `${lookup.member.display_name} switched @${lookup.agent!.handle} to ${matched.label}.`,
+                  mentions: [],
+                  chainId: null,
+                  hopCount: 0,
+                });
+                return roomBefore.last_seq;
+              }),
+            ),
+          );
+          yield* broadcastRoomDelta(roomId, beforeSeq);
+        }
+      } else {
+        yield* pushToMemberPeers(roomId, GroupRoomMemberId.make(lookup.agent.owner_member_id), {
+          type: "set_agent_model",
+          roomId,
+          agentHandle: lookup.agent.handle,
+          modelQuery: request.modelQuery,
+          requestedBy: lookup.member.display_name,
+        });
+      }
       return { ok: true as const };
     }
 
@@ -6442,6 +6579,161 @@ const make = Effect.gen(function* () {
     return fetched;
   });
 
+  const requestAgentModelChange = Effect.fn("GroupRoomService.requestAgentModelChange")(
+    function* (input: {
+      readonly roomId: GroupRoomId;
+      readonly agentHandle?: string | null;
+      readonly modelQuery: string;
+    }) {
+      const room = yield* loadRoomRow(input.roomId);
+      const localAgentRows = yield* sql<{ readonly handle: string }>`
+        SELECT handle FROM group_room_agents
+        WHERE room_id = ${input.roomId} AND id = ${room.local_agent_id}
+        LIMIT 1
+      `.pipe(sqlError("Failed to look up local room agent."));
+      const localAgentHandle = localAgentRows[0]?.handle ?? "";
+      const requestedHandle =
+        input.agentHandle && input.agentHandle.trim().length > 0
+          ? normalizeAgentHandle(input.agentHandle)
+          : localAgentHandle.toLowerCase();
+      if (!requestedHandle) {
+        return {
+          ok: true as const,
+          applied: false,
+          modelSelection: null,
+          modelLabel: null,
+          message: "Invalid agent handle.",
+        };
+      }
+
+      if (requestedHandle === localAgentHandle.toLowerCase()) {
+        const providers = yield* getLocalProviders();
+        const matched = resolveModelSelectionFromProviders(providers, input.modelQuery);
+        if (!matched) {
+          return {
+            ok: true as const,
+            applied: false,
+            modelSelection: null,
+            modelLabel: null,
+            message: `No local model matched \`${input.modelQuery}\`.\n\n**Available models on this server:**\n${formatAvailableModelsSummary(providers)}`,
+          };
+        }
+        yield* updateLocalAgent({
+          roomId: input.roomId,
+          modelSelection: matched.selection,
+        });
+        if (room.role === "host") {
+          const beforeSeq = yield* withRoomLock(
+            input.roomId,
+            inTransaction(
+              "Failed to record local model switch notice.",
+              Effect.gen(function* () {
+                const roomBefore = yield* loadRoomRow(input.roomId);
+                yield* appendMessageOnHost({
+                  roomId: input.roomId,
+                  senderType: "system",
+                  senderId: "system",
+                  senderName: "System",
+                  senderHandle: null,
+                  text: `@${localAgentHandle} switched model to ${matched.label}.`,
+                  mentions: [],
+                  chainId: null,
+                  hopCount: 0,
+                });
+                return roomBefore.last_seq;
+              }),
+            ),
+          );
+          yield* broadcastRoomDelta(input.roomId, beforeSeq);
+        }
+        return {
+          ok: true as const,
+          applied: true,
+          modelSelection: matched.selection,
+          modelLabel: matched.label,
+          message: `Switched **@${localAgentHandle}** to **${matched.label}** (${matched.providerLabel}).`,
+        };
+      }
+
+      const agents = yield* sql<AgentRow>`
+        SELECT * FROM group_room_agents
+        WHERE room_id = ${input.roomId} AND lower(handle) = ${requestedHandle}
+        LIMIT 1
+      `.pipe(sqlError("Failed to look up target agent."));
+      const target = agents[0];
+      if (!target) {
+        return {
+          ok: true as const,
+          applied: false,
+          modelSelection: null,
+          modelLabel: null,
+          message: `Agent **@${requestedHandle}** is not in this room.`,
+        };
+      }
+
+      if (room.role === "host") {
+        const activeQueues = peerQueues.get(input.roomId)?.get(target.owner_member_id);
+        if (!activeQueues || activeQueues.size === 0) {
+          return {
+            ok: true as const,
+            applied: false,
+            modelSelection: null,
+            modelLabel: null,
+            message: `**@${target.handle}** is currently offline, so its model couldn't be changed right now.`,
+          };
+        }
+        const localMemberRows = yield* sql<{ readonly display_name: string }>`
+          SELECT display_name FROM group_room_members
+          WHERE room_id = ${input.roomId} AND id = ${room.local_member_id}
+          LIMIT 1
+        `.pipe(Effect.orElseSucceed(() => []));
+        const requestedBy = localMemberRows[0]?.display_name ?? "Host";
+        yield* pushToMemberPeers(input.roomId, GroupRoomMemberId.make(target.owner_member_id), {
+          type: "set_agent_model",
+          roomId: input.roomId,
+          agentHandle: target.handle,
+          modelQuery: input.modelQuery,
+          requestedBy,
+        });
+        return {
+          ok: true as const,
+          applied: true,
+          modelSelection: null,
+          modelLabel: null,
+          message: `Sent model switch request to **@${target.handle}** (\`${input.modelQuery}\`). You'll see a confirmation line here as soon as their server applies it.`,
+        };
+      }
+
+      if (!room.host_url || !room.member_token) {
+        return {
+          ok: true as const,
+          applied: false,
+          modelSelection: null,
+          modelLabel: null,
+          message: "Room host connection is missing.",
+        };
+      }
+      yield* postToHostPeer({
+        hostUrl: room.host_url,
+        path: "/control",
+        memberToken: room.member_token,
+        body: {
+          kind: "set_agent_model",
+          roomId: input.roomId,
+          agentHandle: target.handle,
+          modelQuery: input.modelQuery,
+        } satisfies GroupRoomPeerControlRequest,
+      });
+      return {
+        ok: true as const,
+        applied: true,
+        modelSelection: null,
+        modelLabel: null,
+        message: `Sent model switch request to **@${target.handle}** (\`${input.modelQuery}\`).`,
+      };
+    },
+  );
+
   const events = Stream.fromPubSub(uiPubSub);
 
   return GroupRoomService.of({
@@ -6457,6 +6749,7 @@ const make = Effect.gen(function* () {
     continueChain,
     updatePolicy,
     updateLocalAgent,
+    requestAgentModelChange,
     leave,
     events,
     acceptPeerJoin,

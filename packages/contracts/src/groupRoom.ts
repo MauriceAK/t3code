@@ -478,6 +478,12 @@ export const GroupRoomPeerControlRequest = Schema.Union([
     modelLabel: Schema.optionalKey(Schema.NullOr(Schema.String)),
   }),
   Schema.Struct({
+    kind: Schema.Literal("set_agent_model"),
+    roomId: GroupRoomId,
+    agentHandle: TrimmedNonEmptyString,
+    modelQuery: TrimmedNonEmptyString,
+  }),
+  Schema.Struct({
     kind: Schema.Literal("leave"),
     roomId: GroupRoomId,
   }),
@@ -510,6 +516,13 @@ export const GroupRoomPeerStreamFrame = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("progress"),
     progress: GroupRoomAgentProgress,
+  }),
+  Schema.Struct({
+    type: Schema.Literal("set_agent_model"),
+    roomId: GroupRoomId,
+    agentHandle: TrimmedNonEmptyString,
+    modelQuery: TrimmedNonEmptyString,
+    requestedBy: TrimmedNonEmptyString,
   }),
   Schema.Struct({
     type: Schema.Literal("heartbeat"),
