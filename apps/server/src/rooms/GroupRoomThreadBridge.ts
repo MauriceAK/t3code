@@ -237,6 +237,82 @@ export function makeThreadMessageEvents(input: {
   return events;
 }
 
+export function makeLiveProgressEvents(input: {
+  readonly roomId: GroupRoomId;
+  readonly dispatchId: string;
+  readonly eventNonce: string;
+  readonly tick: number;
+  readonly threadId: ThreadId;
+  readonly ordinal: number;
+  readonly runOrdinal: number;
+  readonly modelSelection: ModelSelection;
+  readonly title: string;
+  readonly text: string;
+  readonly status: "running" | "completed" | "interrupted";
+  readonly startedAt: DateTime.Utc;
+  readonly updatedAt: DateTime.Utc;
+}): ReadonlyArray<OrchestrationV2DomainEvent> {
+  const isDone = input.status !== "running";
+  const turnItemId = TurnItemId.make(`room-live:${input.roomId}:${input.dispatchId}`);
+  const runId = RunId.make(`room-live-run:${input.roomId}:${input.dispatchId}`);
+  const userMessageId = MessageId.make(`room-live-msg:${input.roomId}:${input.dispatchId}`);
+  const runEvent: OrchestrationV2DomainEvent = {
+    id: EventId.make(
+      `room-live-run-ev:${input.roomId}:${input.dispatchId}:${input.eventNonce}:${input.tick}`,
+    ),
+    type: "run.updated",
+    threadId: input.threadId,
+    runId,
+    providerInstanceId: input.modelSelection.instanceId,
+    occurredAt: input.updatedAt,
+    payload: {
+      id: runId,
+      threadId: input.threadId,
+      ordinal: input.runOrdinal,
+      providerInstanceId: input.modelSelection.instanceId,
+      modelSelection: input.modelSelection,
+      providerThreadId: null,
+      userMessageId,
+      rootNodeId: null,
+      activeAttemptId: null,
+      status: input.status,
+      requestedAt: input.startedAt,
+      startedAt: input.startedAt,
+      completedAt: isDone ? input.updatedAt : null,
+      checkpointId: null,
+      contextHandoffId: null,
+    },
+  };
+  const itemEvent: OrchestrationV2DomainEvent = {
+    id: EventId.make(
+      `room-live-ev:${input.roomId}:${input.dispatchId}:${input.eventNonce}:${input.tick}`,
+    ),
+    type: "turn-item.updated",
+    threadId: input.threadId,
+    occurredAt: input.updatedAt,
+    payload: {
+      id: turnItemId,
+      threadId: input.threadId,
+      runId,
+      nodeId: null,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: input.ordinal,
+      type: "reasoning",
+      title: input.title,
+      text: input.text,
+      streaming: !isDone,
+      status: input.status,
+      startedAt: input.startedAt,
+      completedAt: isDone ? input.updatedAt : null,
+      updatedAt: input.updatedAt,
+    },
+  };
+  return [runEvent, itemEvent];
+}
+
 interface RoomMirrorRow {
   readonly id: string;
   readonly local_project_id: string | null;
@@ -281,10 +357,17 @@ const make = Effect.gen(function* () {
   const liveProgressState = new Map<
     string,
     {
+      readonly roomId: GroupRoomId;
+      readonly dispatchId: string;
+      readonly agentHandle: string;
+      readonly eventNonce: string;
       readonly threadId: ThreadId;
       readonly ordinal: number;
+      readonly runOrdinal: number;
+      readonly modelSelection: ModelSelection;
       readonly startedAt: DateTime.Utc;
       tick: number;
+      hasReasoningText: boolean;
       lastText: string;
       lastTitle: string;
     }
@@ -310,7 +393,19 @@ const make = Effect.gen(function* () {
 
   const allocateRunOrdinal = Effect.fn("GroupRoomThreadBridge.allocateRunOrdinal")(function* (
     threadId: ThreadId,
+    existingRunId?: RunId,
   ) {
+    if (existingRunId) {
+      const existing = yield* sql<{ readonly ordinal: number }>`
+        SELECT ordinal
+        FROM orchestration_v2_projection_runs
+        WHERE run_id = ${existingRunId}
+        LIMIT 1
+      `.pipe(Effect.orElseSucceed(() => []));
+      if (existing[0] && existing[0].ordinal >= 1) {
+        return existing[0].ordinal;
+      }
+    }
     let current = threadMaxRunOrdinal.get(threadId);
     if (current === undefined) {
       const rows = yield* sql<{ readonly max_ord: number | null }>`
@@ -323,6 +418,50 @@ const make = Effect.gen(function* () {
     const next = Math.max(1, current + 1);
     threadMaxRunOrdinal.set(threadId, next);
     return next;
+  });
+
+  const finalizeLiveProgress = Effect.fn("GroupRoomThreadBridge.finalizeLiveProgress")(function* (
+    roomId: GroupRoomId,
+    options: {
+      readonly status: "completed" | "interrupted";
+      readonly agentHandle?: string | null;
+    },
+  ) {
+    const matchHandle = options.agentHandle?.trim().toLowerCase() ?? null;
+    const keysToClose: Array<string> = [];
+    for (const [key, entry] of liveProgressState.entries()) {
+      if (entry.roomId !== roomId) continue;
+      if (matchHandle !== null && entry.agentHandle.toLowerCase() !== matchHandle) continue;
+      keysToClose.push(key);
+    }
+    if (keysToClose.length === 0) return;
+    const nowUtc = yield* DateTime.now;
+    for (const key of keysToClose) {
+      const state = liveProgressState.get(key);
+      if (!state) continue;
+      state.tick += 1;
+      const title =
+        options.status === "interrupted"
+          ? `@${state.agentHandle}: Stopped`
+          : `@${state.agentHandle}: Thought`;
+      const events = makeLiveProgressEvents({
+        roomId: state.roomId,
+        dispatchId: state.dispatchId,
+        eventNonce: state.eventNonce,
+        tick: state.tick,
+        threadId: state.threadId,
+        ordinal: state.ordinal,
+        runOrdinal: state.runOrdinal,
+        modelSelection: state.modelSelection,
+        title,
+        text: state.lastText || title,
+        status: options.status,
+        startedAt: state.startedAt,
+        updatedAt: nowUtc,
+      });
+      yield* eventSink.write({ events }).pipe(Effect.ignore);
+      liveProgressState.delete(key);
+    }
   });
 
   const withRoomSyncLock = <A, E, R>(
@@ -472,6 +611,12 @@ const make = Effect.gen(function* () {
     let lastEventSequence = 0;
 
     for (const msg of pending) {
+      if (msg.senderType === "agent") {
+        yield* finalizeLiveProgress(roomId, {
+          status: "completed",
+          agentHandle: msg.senderHandle ?? null,
+        });
+      }
       const formatted = formatRoomMessageForThread(msg, detail.room.localMemberId);
       const overrideId = options?.messageIdByRoomMessageId?.get(msg.id);
       const messageId = overrideId ?? MessageId.make(`room-mirror:${roomId}:${msg.seq}`);
@@ -595,16 +740,36 @@ const make = Effect.gen(function* () {
     const threadId = ThreadId.make(mirrorIdRaw);
 
     const key = `${roomId}:${progress.dispatchId}`;
-    const at = DateTime.makeUnsafe(progress.updatedAt);
+    const nowUtc = yield* DateTime.now;
+    const msgAt = DateTime.makeUnsafe(progress.updatedAt);
+    const at = DateTime.toEpochMillis(nowUtc) > DateTime.toEpochMillis(msgAt) ? nowUtc : msgAt;
     let state = liveProgressState.get(key);
     if (!state) {
       if (progress.phase === "done") return;
+      const detailResult = yield* groupRooms.get({ roomId }).pipe(Effect.result);
+      const modelSelection: ModelSelection =
+        detailResult._tag === "Success" && detailResult.success.localConfig.modelSelection
+          ? detailResult.success.localConfig.modelSelection
+          : {
+              instanceId: ProviderInstanceId.make("codex"),
+              model: "default",
+            };
+      const runId = RunId.make(`room-live-run:${roomId}:${progress.dispatchId}`);
       const ordinal = yield* allocateOrdinal(threadId);
+      const runOrdinal = yield* allocateRunOrdinal(threadId, runId);
+      const eventNonce = (yield* randomUuidV4).slice(0, 8);
       state = {
+        roomId,
+        dispatchId: progress.dispatchId,
+        agentHandle: progress.agentHandle,
+        eventNonce,
         threadId,
         ordinal,
+        runOrdinal,
+        modelSelection,
         startedAt: at,
         tick: 0,
+        hasReasoningText: false,
         lastText: "",
         lastTitle: `@${progress.agentHandle}: Thinking...`,
       };
@@ -617,44 +782,38 @@ const make = Effect.gen(function* () {
     const title = isDone
       ? `@${progress.agentHandle}: Thought`
       : `@${progress.agentHandle}: ${summaryLabel}`;
-    const bodyText =
-      progress.reasoningText && progress.reasoningText.trim().length > 0
-        ? progress.reasoningText.trim()
-        : state.lastText.length > 0
-          ? state.lastText
-          : `@${progress.agentHandle}: ${summaryLabel}`;
+    const incomingReasoning = progress.reasoningText?.trim() ?? "";
+    let bodyText: string;
+    if (incomingReasoning.length > 0) {
+      state.hasReasoningText = true;
+      bodyText = incomingReasoning;
+    } else if (state.hasReasoningText && state.lastText.length > 0) {
+      bodyText = state.lastText;
+    } else if (isDone && state.lastText.length > 0) {
+      bodyText = state.lastText;
+    } else {
+      bodyText = `@${progress.agentHandle}: ${summaryLabel}`;
+    }
 
     state.lastText = bodyText;
     state.lastTitle = title;
 
-    const turnItemId = TurnItemId.make(`room-live:${roomId}:${progress.dispatchId}`);
-    const runId = RunId.make(`room-live-run:${roomId}:${progress.dispatchId}`);
-    const event: OrchestrationV2DomainEvent = {
-      id: EventId.make(`room-live-ev:${roomId}:${progress.dispatchId}:${state.tick}`),
-      type: "turn-item.updated",
+    const events = makeLiveProgressEvents({
+      roomId,
+      dispatchId: progress.dispatchId,
+      eventNonce: state.eventNonce,
+      tick: state.tick,
       threadId,
-      occurredAt: at,
-      payload: {
-        id: turnItemId,
-        threadId,
-        runId,
-        nodeId: null,
-        providerThreadId: null,
-        providerTurnId: null,
-        nativeItemRef: null,
-        parentItemId: null,
-        ordinal: state.ordinal,
-        type: "reasoning",
-        title,
-        text: bodyText,
-        streaming: !isDone,
-        status: isDone ? "completed" : "running",
-        startedAt: state.startedAt,
-        completedAt: isDone ? at : null,
-        updatedAt: at,
-      },
-    };
-    yield* eventSink.write({ events: [event] }).pipe(Effect.ignore);
+      ordinal: state.ordinal,
+      runOrdinal: state.runOrdinal,
+      modelSelection: state.modelSelection,
+      title,
+      text: bodyText,
+      status: isDone ? "completed" : "running",
+      startedAt: state.startedAt,
+      updatedAt: at,
+    });
+    yield* eventSink.write({ events }).pipe(Effect.ignore);
     if (isDone) {
       liveProgressState.delete(key);
     }
@@ -795,6 +954,7 @@ const make = Effect.gen(function* () {
 
     if (command.type === "run.interrupt") {
       yield* groupRooms.stopAll({ roomId });
+      yield* withRoomSyncLock(roomId, finalizeLiveProgress(roomId, { status: "interrupted" }));
       const sequence = yield* syncRoom(roomId);
       return { sequence };
     }

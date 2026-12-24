@@ -11,6 +11,7 @@ import {
 
 import {
   formatRoomMessageForThread,
+  makeLiveProgressEvents,
   makeThreadMessageEvents,
   unwrapNativeRoomMentions,
 } from "./GroupRoomThreadBridge.ts";
@@ -130,5 +131,69 @@ describe("GroupRoomThreadBridge helpers", () => {
       },
     });
     expect(userEvents.map((e) => e.type)).toEqual(["message.updated", "turn-item.updated"]);
+  });
+
+  it("emits paired running run.updated and streaming reasoning turn-item events for live agent progress", () => {
+    const startedAt = DateTime.makeUnsafe("2026-12-24T15:00:00.000Z");
+    const updatedAt = DateTime.makeUnsafe("2026-12-24T15:00:04.000Z");
+    const modelSelection = {
+      instanceId: ProviderInstanceId.make("codex"),
+      model: "default",
+    };
+
+    const liveEvents = makeLiveProgressEvents({
+      roomId: GroupRoomId.make("r1"),
+      dispatchId: "rdisp-1",
+      eventNonce: "abc12345",
+      tick: 2,
+      threadId: ThreadId.make("room-thread-1"),
+      ordinal: 10,
+      runOrdinal: 7,
+      modelSelection,
+      title: "@daud-agent: Running command...",
+      text: "@daud-agent: Running command...",
+      status: "running",
+      startedAt,
+      updatedAt,
+    });
+
+    expect(liveEvents.map((e) => e.type)).toEqual(["run.updated", "turn-item.updated"]);
+    const runEv = liveEvents[0];
+    const itemEv = liveEvents[1];
+    expect(runEv?.type).toBe("run.updated");
+    expect(itemEv?.type).toBe("turn-item.updated");
+    if (runEv?.type === "run.updated" && itemEv?.type === "turn-item.updated") {
+      expect(runEv.payload.status).toBe("running");
+      expect(runEv.payload.completedAt).toBeNull();
+      expect(itemEv.payload.runId).toBe(runEv.payload.id);
+      expect(itemEv.payload.status).toBe("running");
+      expect(itemEv.payload.type).toBe("reasoning");
+      if (itemEv.payload.type === "reasoning") {
+        expect(itemEv.payload.streaming).toBe(true);
+        expect(itemEv.payload.text).toBe("@daud-agent: Running command...");
+      }
+    }
+
+    const doneEvents = makeLiveProgressEvents({
+      roomId: GroupRoomId.make("r1"),
+      dispatchId: "rdisp-1",
+      eventNonce: "abc12345",
+      tick: 3,
+      threadId: ThreadId.make("room-thread-1"),
+      ordinal: 10,
+      runOrdinal: 7,
+      modelSelection,
+      title: "@daud-agent: Thought",
+      text: "@daud-agent: Running command...",
+      status: "completed",
+      startedAt,
+      updatedAt,
+    });
+    const doneRun = doneEvents[0];
+    expect(doneRun?.type).toBe("run.updated");
+    if (doneRun?.type === "run.updated") {
+      expect(doneRun.payload.status).toBe("completed");
+      expect(doneRun.payload.completedAt).not.toBeNull();
+    }
   });
 });
