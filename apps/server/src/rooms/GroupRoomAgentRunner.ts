@@ -25,12 +25,17 @@ import * as Layer from "effect/Layer";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ServerConfig from "../config.ts";
-import { extractLocalImagesFromReply, type RoomRawImage } from "./roomMedia.ts";
+import {
+  extractHtmlRendersFromTurnItems,
+  extractLocalImagesFromReply,
+  type RoomRawImage,
+} from "./roomMedia.ts";
 
 export interface GroupRoomAgentProgressUpdate {
   readonly phase: GroupRoomAgentProgressPhase;
   readonly summary: string | null;
   readonly reasoningText: string | null;
+  readonly streamingText?: string | null;
 }
 
 export interface GroupRoomAgentRunInput {
@@ -86,8 +91,9 @@ export class GroupRoomAgentRunner extends Context.Service<
 >()("t3/rooms/GroupRoomAgentRunner") {}
 
 const WAIT_SLICE_MS = 30_000;
-const PROGRESS_POLL_INTERVAL = Duration.millis(700);
+const PROGRESS_POLL_INTERVAL = Duration.millis(350);
 const PROGRESS_REASONING_MAX_CHARS = 3_500;
+const PROGRESS_STREAMING_TEXT_MAX_CHARS = 16_000;
 
 function summarizeTurnItemActivity(item: OrchestrationV2TurnItem): string | null {
   switch (item.type) {
@@ -122,11 +128,15 @@ function extractProgressFromTurnItems(
 
   const reasoningParts: Array<string> = [];
   let latestSummary: string | null = null;
+  let latestAssistantText: string | null = null;
   let phase: GroupRoomAgentProgressPhase = "thinking";
 
   for (const item of relevant) {
     if (shareReasoning && item.type === "reasoning" && item.text.trim().length > 0) {
       reasoningParts.push(item.text.trim());
+    }
+    if (item.type === "assistant_message" && item.text.trim().length > 0) {
+      latestAssistantText = item.text;
     }
     const label = summarizeTurnItemActivity(item);
     if (label !== null) {
@@ -147,11 +157,17 @@ function extractProgressFromTurnItems(
         ? combinedReasoning
         : null;
 
-  if (latestSummary === null && clippedReasoning === null) return null;
+  const clippedStreaming =
+    latestAssistantText && latestAssistantText.length > PROGRESS_STREAMING_TEXT_MAX_CHARS
+      ? `${latestAssistantText.slice(0, PROGRESS_STREAMING_TEXT_MAX_CHARS)}…`
+      : latestAssistantText;
+
+  if (latestSummary === null && clippedReasoning === null && clippedStreaming === null) return null;
   return {
     phase,
     summary: latestSummary ?? "Thinking...",
     reasoningText: clippedReasoning,
+    ...(clippedStreaming !== null ? { streamingText: clippedStreaming } : {}),
   };
 }
 
@@ -691,7 +707,7 @@ const makeFromOrchestration = Effect.gen(function* () {
     let lastProgressDigest = "";
     const emitProgress = (update: GroupRoomAgentProgressUpdate) => {
       if (!input.onProgress) return Effect.void;
-      const digest = `${update.phase}|${update.summary ?? ""}|${update.reasoningText ?? ""}`;
+      const digest = `${update.phase}|${update.summary ?? ""}|${update.reasoningText ?? ""}|${update.streamingText ?? ""}`;
       if (digest === lastProgressDigest) return Effect.void;
       lastProgressDigest = digest;
       return input.onProgress(update).pipe(Effect.ignore);
@@ -830,7 +846,7 @@ const makeFromOrchestration = Effect.gen(function* () {
     }
 
     const records = yield* threadManagement
-      .getThreadRecords(threadId, ["messages", "runs", "contextTransfers"])
+      .getThreadRecords(threadId, ["messages", "runs", "contextTransfers", "turnItems"])
       .pipe(mapRunError(`Failed to read reply from @${input.agentHandle}.`));
 
     // Verify finalRun belongs to this dispatch's own run (or a restart continuation of it).
@@ -897,11 +913,18 @@ const makeFromOrchestration = Effect.gen(function* () {
     const latestAssistant = assistantMessages.at(-1);
     const rawReply = latestAssistant?.text ?? "";
     const serverConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+    const attachmentsDir = serverConfig._tag === "Some" ? serverConfig.value.attachmentsDir : null;
     const extracted = extractLocalImagesFromReply({
       text: rawReply,
       attachments: latestAssistant?.attachments,
-      attachmentsDir: serverConfig._tag === "Some" ? serverConfig.value.attachmentsDir : null,
+      attachmentsDir,
     });
+    const htmlCards = extractHtmlRendersFromTurnItems({
+      turnItems: records.turnItems ?? [],
+      matchingRunIds,
+      attachmentsDir,
+    });
+    const combinedAttachments: ReadonlyArray<RoomRawImage> = [...htmlCards, ...extracted.images];
     // Preserve leading spaces/tabs so indented Markdown code blocks in agent replies are not stripped.
     const replyText =
       extracted.cleanedText.trim().length > 0 ? extracted.cleanedText.replace(/\s+$/, "") : "";
@@ -910,11 +933,11 @@ const makeFromOrchestration = Effect.gen(function* () {
       text:
         replyText.length > 0
           ? replyText
-          : extracted.images.length > 0
+          : combinedAttachments.length > 0
             ? ""
             : "(Completed with no text output.)",
       backingThreadId: threadId,
-      ...(extracted.images.length > 0 ? { attachments: extracted.images } : {}),
+      ...(combinedAttachments.length > 0 ? { attachments: combinedAttachments } : {}),
     };
   });
 

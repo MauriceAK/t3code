@@ -7,6 +7,7 @@ import {
   MessageId,
   ProviderInstanceId,
   ThreadId,
+  TurnItemId,
 } from "@t3tools/contracts";
 
 import {
@@ -300,5 +301,94 @@ describe("GroupRoomThreadBridge helpers", () => {
       model: "gemini-4-neon",
     });
     expect(resolveModelSelectionFromProviders(providers as never, "nonexistent-xyz")).toBeNull();
+  });
+
+  it("emits native system_notice, html_render dynamic_tool, and live streaming reply events", () => {
+    const modelSelection = {
+      instanceId: ProviderInstanceId.make("codex"),
+      model: "default",
+    };
+
+    const noticeEvents = makeThreadMessageEvents({
+      eventPrefix: "room-mirror",
+      threadId: ThreadId.make("room-thread-1"),
+      messageId: MessageId.make("room-mirror:r1:9"),
+      ordinal: 9,
+      role: "assistant",
+      isSystemNotice: true,
+      text: "Daud joined with @daud-agent.",
+      createdAt: "2026-12-24T15:00:00.000Z",
+      completedRun: {
+        ordinal: 9,
+        modelSelection,
+        completedAt: null,
+      },
+    });
+    expect(noticeEvents.map((e) => e.type)).toEqual(["turn-item.updated", "run.updated"]);
+    const noticeItem = noticeEvents[0];
+    expect(noticeItem?.type).toBe("turn-item.updated");
+    if (noticeItem?.type === "turn-item.updated") {
+      expect(noticeItem.payload.type).toBe("system_notice");
+    }
+
+    const htmlEvents = makeThreadMessageEvents({
+      eventPrefix: "room-mirror",
+      threadId: ThreadId.make("room-thread-1"),
+      messageId: MessageId.make("room-mirror:r1:10"),
+      ordinal: 10,
+      role: "assistant",
+      text: `${formatAgentHeaderPill("@daud-agent")}\n\nHere is the chart.`,
+      htmlRenders: [
+        {
+          attachmentId: "thread-1-abc-html",
+          title: "RTP Chart",
+          height: 360,
+        },
+      ],
+      createdAt: "2026-12-24T15:01:00.000Z",
+      completedRun: {
+        ordinal: 10,
+        modelSelection,
+        completedAt: "2026-12-24T15:01:00.000Z",
+      },
+    });
+    expect(htmlEvents.map((e) => e.type)).toEqual([
+      "turn-item.updated",
+      "message.updated",
+      "turn-item.updated",
+      "run.updated",
+    ]);
+    const toolEv = htmlEvents[0];
+    if (toolEv?.type === "turn-item.updated" && toolEv.payload.type === "dynamic_tool") {
+      expect(toolEv.payload.toolName).toBe("mcp__t3-code__html_render");
+    }
+
+    const streamEvents = makeLiveProgressEvents({
+      roomId: GroupRoomId.make("r1"),
+      dispatchId: "rdisp-2",
+      eventNonce: "xyz",
+      tick: 4,
+      threadId: ThreadId.make("room-thread-1"),
+      ordinal: 11,
+      runOrdinal: 11,
+      modelSelection,
+      title: "@daud-agent: Writing reply...",
+      text: "@daud-agent: Writing reply...",
+      status: "running",
+      startedAt: DateTime.makeUnsafe("2026-12-24T15:02:00.000Z"),
+      updatedAt: DateTime.makeUnsafe("2026-12-24T15:02:02.000Z"),
+      streamingReply: {
+        messageId: MessageId.make("room-live-reply:r1:rdisp-2"),
+        turnItemId: TurnItemId.make("room-live-reply-ti:r1:rdisp-2"),
+        ordinal: 12,
+        text: `${formatAgentHeaderPill("@daud-agent")}\n\nWorking on it...`,
+      },
+    });
+    expect(streamEvents.map((e) => e.type)).toEqual([
+      "run.updated",
+      "turn-item.updated",
+      "message.updated",
+      "turn-item.updated",
+    ]);
   });
 });

@@ -77,7 +77,7 @@ import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as GroupRoomAgentRunner from "./GroupRoomAgentRunner.ts";
 import {
   fallbackRoomMediaRoot,
-  normalizeImageMimeType,
+  normalizeRoomMediaMimeType,
   readRoomMediaFile,
   ROOM_MEDIA_MAX_BYTES,
   ROOM_MEDIA_MAX_PER_MESSAGE,
@@ -2448,6 +2448,7 @@ const make = Effect.gen(function* () {
             phase: update.phase,
             summary: update.summary,
             reasoningText: update.reasoningText,
+            ...(update.streamingText !== undefined ? { streamingText: update.streamingText } : {}),
             updatedAt: yield* nowIso,
           };
           yield* notifyUi({
@@ -2474,6 +2475,9 @@ const make = Effect.gen(function* () {
                   phase: update.phase,
                   summary: update.summary,
                   reasoningText: update.reasoningText,
+                  ...(update.streamingText !== undefined
+                    ? { streamingText: update.streamingText }
+                    : {}),
                 } satisfies GroupRoomPeerMessageRequest,
               });
             }
@@ -2547,6 +2551,7 @@ const make = Effect.gen(function* () {
               name: img.name,
               mimeType: img.mimeType,
               bytes: img.bytes,
+              ...(img.htmlRender ? { htmlRender: img.htmlRender } : {}),
             });
             if (saved) stored.push(saved);
           }
@@ -2565,7 +2570,9 @@ const make = Effect.gen(function* () {
             mimeType: img.mimeType,
             bytes: img.bytes,
           });
-          if (uploaded) stored.push(uploaded);
+          if (uploaded) {
+            stored.push(img.htmlRender ? { ...uploaded, htmlRender: img.htmlRender } : uploaded);
+          }
         }
         return stored;
       });
@@ -5463,6 +5470,9 @@ const make = Effect.gen(function* () {
         phase: request.phase,
         summary: request.summary ? request.summary.slice(0, 200) : null,
         reasoningText: request.reasoningText ? request.reasoningText.slice(0, 4_000) : null,
+        ...(request.streamingText !== undefined
+          ? { streamingText: request.streamingText ? request.streamingText.slice(0, 16_000) : null }
+          : {}),
         updatedAt: yield* nowIso,
       };
       yield* notifyUi({
@@ -5848,7 +5858,7 @@ const make = Effect.gen(function* () {
     for (const upload of uploads) {
       const bytes = decodeBase64Bytes(upload.dataBase64);
       if (!bytes) continue;
-      const mime = normalizeImageMimeType(upload.mimeType, upload.name);
+      const mime = normalizeRoomMediaMimeType(upload.mimeType, upload.name);
       if (!mime) continue;
       const uploaded = yield* uploadImageToHostPeer({
         hostUrl: room.host_url,
@@ -5858,7 +5868,11 @@ const make = Effect.gen(function* () {
         mimeType: mime,
         bytes,
       });
-      if (uploaded) uploadedAttachments.push(uploaded);
+      if (uploaded) {
+        uploadedAttachments.push(
+          upload.htmlRender ? { ...uploaded, htmlRender: upload.htmlRender } : uploaded,
+        );
+      }
     }
 
     const responseText = yield* postToHostPeer({
@@ -6563,7 +6577,7 @@ const make = Effect.gen(function* () {
         return {
           bytes: new Uint8Array(buf),
           mimeType:
-            normalizeImageMimeType(res.headers["content-type"], undefined) ?? input.mimeType,
+            normalizeRoomMediaMimeType(res.headers["content-type"], undefined) ?? input.mimeType,
         };
       }),
     ).pipe(Effect.orElseSucceed(() => null));
@@ -6572,7 +6586,10 @@ const make = Effect.gen(function* () {
       attachmentsDir: mediaAttachmentsDir,
       roomId: input.roomId,
       id: input.attachmentId,
-      name: `${input.attachmentId}.png`,
+      name:
+        fetched.mimeType === "text/html"
+          ? `${input.attachmentId}.html`
+          : `${input.attachmentId}.png`,
       mimeType: fetched.mimeType,
       bytes: fetched.bytes,
     });

@@ -10,12 +10,22 @@ import {
   type ChatAttachment,
   type ChatImageAttachment,
   type GroupRoomAttachment,
+  type GroupRoomHtmlRenderMeta,
+  type OrchestrationV2TurnItem,
 } from "@t3tools/contracts";
+import {
+  clampHtmlRenderHeight,
+  HTML_RENDER_MAX_TITLE_LENGTH,
+  type HtmlRenderReference,
+} from "@t3tools/shared/htmlRender";
+import { htmlRenderFromToolItem } from "@t3tools/shared/toolOutput";
 
+import { resolveAttachmentRelativePath } from "../attachmentPaths.ts";
 import { createAttachmentId, resolveAttachmentPath } from "../attachmentStore.ts";
 import { inferImageExtension, SAFE_IMAGE_FILE_EXTENSIONS } from "../imageMime.ts";
 
 export const ROOM_MEDIA_MAX_BYTES = 6 * 1024 * 1024;
+export const ROOM_HTML_MAX_BYTES = 512 * 1024;
 export const ROOM_MEDIA_MAX_PER_MESSAGE = 4;
 
 const SAFE_ID_RE = /^[a-z0-9_-]{8,96}$/i;
@@ -29,10 +39,13 @@ const EXT_TO_MIME: Readonly<Record<string, string>> = {
   ".gif": "image/gif",
 };
 
+const ALL_MEDIA_EXTENSIONS = [...SAFE_IMAGE_FILE_EXTENSIONS, ".html"] as const;
+
 export interface RoomRawImage {
   readonly name: string;
   readonly mimeType: string;
   readonly bytes: Uint8Array;
+  readonly htmlRender?: GroupRoomHtmlRenderMeta | undefined;
 }
 
 export function fallbackRoomMediaRoot(): string {
@@ -60,6 +73,18 @@ export function normalizeImageMimeType(
   return null;
 }
 
+export function normalizeRoomMediaMimeType(
+  mimeType: string | null | undefined,
+  fileName?: string,
+): string | null {
+  const lowered = mimeType?.split(";")[0]?.trim().toLowerCase();
+  if (lowered === "text/html") return "text/html";
+  if (fileName && NodePath.extname(fileName).toLowerCase() === ".html") {
+    return "text/html";
+  }
+  return normalizeImageMimeType(mimeType, fileName);
+}
+
 export function saveRoomMediaFile(input: {
   readonly attachmentsDir: string;
   readonly roomId: string;
@@ -67,24 +92,34 @@ export function saveRoomMediaFile(input: {
   readonly mimeType: string;
   readonly bytes: Uint8Array;
   readonly id?: string;
+  readonly htmlRender?: GroupRoomHtmlRenderMeta | undefined;
 }): GroupRoomAttachment | null {
-  const normalizedMime = normalizeImageMimeType(input.mimeType, input.name);
+  const normalizedMime = normalizeRoomMediaMimeType(input.mimeType, input.name);
   if (!normalizedMime) return null;
-  if (input.bytes.byteLength === 0 || input.bytes.byteLength > ROOM_MEDIA_MAX_BYTES) {
+  const maxBytes = normalizedMime === "text/html" ? ROOM_HTML_MAX_BYTES : ROOM_MEDIA_MAX_BYTES;
+  if (input.bytes.byteLength === 0 || input.bytes.byteLength > maxBytes) {
     return null;
   }
   const id = input.id && SAFE_ID_RE.test(input.id) ? input.id : `rmed-${NodeCrypto.randomUUID()}`;
-  const ext = inferImageExtension({ mimeType: normalizedMime, fileName: input.name });
+  const ext =
+    normalizedMime === "text/html"
+      ? ".html"
+      : inferImageExtension({ mimeType: normalizedMime, fileName: input.name });
   const dir = NodePath.join(input.attachmentsDir, "group-rooms", safeSegment(input.roomId));
   NodeFS.mkdirSync(dir, { recursive: true });
   const filePath = NodePath.join(dir, `${id}${ext}`);
   NodeFS.writeFileSync(filePath, input.bytes);
-  const safeName = (NodePath.basename(input.name || "image").trim() || `image${ext}`).slice(0, 120);
+  const safeName = (
+    NodePath.basename(
+      input.name || (normalizedMime === "text/html" ? "card.html" : "image"),
+    ).trim() || `media${ext}`
+  ).slice(0, 120);
   return {
     id,
     name: safeName,
     mimeType: normalizedMime,
     sizeBytes: input.bytes.byteLength,
+    ...(input.htmlRender ? { htmlRender: input.htmlRender } : {}),
   };
 }
 
@@ -95,13 +130,14 @@ export function readRoomMediaFile(input: {
 }): { readonly bytes: Uint8Array; readonly mimeType: string } | null {
   if (!SAFE_ID_RE.test(input.attachmentId)) return null;
   const dir = NodePath.join(input.attachmentsDir, "group-rooms", safeSegment(input.roomId));
-  for (const ext of SAFE_IMAGE_FILE_EXTENSIONS) {
+  for (const ext of ALL_MEDIA_EXTENSIONS) {
     const candidate = NodePath.join(dir, `${input.attachmentId}${ext}`);
     if (NodeFS.existsSync(candidate)) {
       const stat = NodeFS.statSync(candidate);
-      if (!stat.isFile() || stat.size === 0 || stat.size > ROOM_MEDIA_MAX_BYTES) return null;
+      const maxBytes = ext === ".html" ? ROOM_HTML_MAX_BYTES : ROOM_MEDIA_MAX_BYTES;
+      if (!stat.isFile() || stat.size === 0 || stat.size > maxBytes) return null;
       const bytes = new Uint8Array(NodeFS.readFileSync(candidate));
-      const mimeType = EXT_TO_MIME[ext] ?? "image/png";
+      const mimeType = ext === ".html" ? "text/html" : (EXT_TO_MIME[ext] ?? "image/png");
       return { bytes, mimeType };
     }
   }
@@ -193,6 +229,76 @@ export function extractLocalImagesFromReply(input: {
   return {
     images,
     cleanedText: promotedRawMatches.size > 0 ? cleanedText.trim() : input.text,
+  };
+}
+
+export function extractHtmlRendersFromTurnItems(input: {
+  readonly turnItems: ReadonlyArray<OrchestrationV2TurnItem>;
+  readonly matchingRunIds: ReadonlySet<string>;
+  readonly attachmentsDir?: string | null | undefined;
+}): ReadonlyArray<RoomRawImage> {
+  if (!input.attachmentsDir) return [];
+  const results: Array<RoomRawImage> = [];
+  const seenAttachmentIds = new Set<string>();
+  for (const item of input.turnItems) {
+    if (results.length >= ROOM_MEDIA_MAX_PER_MESSAGE) break;
+    if (item.type !== "dynamic_tool" || item.status !== "completed") continue;
+    if (item.runId === null || !input.matchingRunIds.has(item.runId)) continue;
+    const ref = htmlRenderFromToolItem(item);
+    if (!ref || seenAttachmentIds.has(ref.attachmentId)) continue;
+    const filePath = resolveAttachmentRelativePath({
+      attachmentsDir: input.attachmentsDir,
+      relativePath: `${ref.attachmentId}.html`,
+    });
+    if (!filePath || !NodeFS.existsSync(filePath)) continue;
+    try {
+      const stat = NodeFS.statSync(filePath);
+      if (!stat.isFile() || stat.size === 0 || stat.size > ROOM_HTML_MAX_BYTES) continue;
+      seenAttachmentIds.add(ref.attachmentId);
+      results.push({
+        name: `${ref.title.slice(0, 60).replace(/[^a-z0-9_-]+/gi, "-") || "card"}.html`,
+        mimeType: "text/html",
+        bytes: new Uint8Array(NodeFS.readFileSync(filePath)),
+        htmlRender: {
+          title: ref.title,
+          height: ref.height,
+          ...(ref.heights ? { heights: ref.heights } : {}),
+        },
+      });
+    } catch {
+      continue;
+    }
+  }
+  return results;
+}
+
+export function materializeRoomHtmlForThread(input: {
+  readonly attachmentsDir: string;
+  readonly threadId: string;
+  readonly attachment: GroupRoomAttachment;
+  readonly bytes: Uint8Array;
+}): HtmlRenderReference | null {
+  if (input.bytes.byteLength === 0 || input.bytes.byteLength > ROOM_HTML_MAX_BYTES) {
+    return null;
+  }
+  const attachmentId = createAttachmentId(input.threadId, "html");
+  if (!attachmentId) return null;
+  const filePath = resolveAttachmentRelativePath({
+    attachmentsDir: input.attachmentsDir,
+    relativePath: `${attachmentId}.html`,
+  });
+  if (!filePath) return null;
+  NodeFS.mkdirSync(NodePath.dirname(filePath), { recursive: true });
+  NodeFS.writeFileSync(filePath, input.bytes);
+  const meta = input.attachment.htmlRender;
+  return {
+    attachmentId,
+    title:
+      (meta?.title ?? input.attachment.name.replace(/\.html$/i, ""))
+        .trim()
+        .slice(0, HTML_RENDER_MAX_TITLE_LENGTH) || "HTML",
+    height: clampHtmlRenderHeight(meta?.height ?? 360),
+    ...(meta?.heights ? { heights: meta.heights } : {}),
   };
 }
 

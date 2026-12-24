@@ -33,6 +33,7 @@ import {
   type RuntimeMode,
 } from "@t3tools/contracts";
 import { randomUuidV4 } from "@t3tools/provider-core/server/randomUuid";
+import type { HtmlRenderReference } from "@t3tools/shared/htmlRender";
 import { normalizeProjectPathForComparison } from "@t3tools/shared/path";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -51,6 +52,7 @@ import * as ThreadManagementService from "../orchestration-v2/ThreadManagementSe
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as GroupRoomService from "./GroupRoomService.ts";
 import {
+  materializeRoomHtmlForThread,
   materializeRoomImageForThread,
   normalizeImageMimeType,
   ROOM_MEDIA_MAX_BYTES,
@@ -150,11 +152,15 @@ export function makeThreadMessageEvents(input: {
   readonly eventPrefix: string;
   readonly threadId: ThreadId;
   readonly messageId: MessageId;
+  readonly turnItemIdOverride?: TurnItemId | undefined;
+  readonly runIdOverride?: RunId | undefined;
   readonly ordinal: number;
   readonly role: "user" | "assistant";
+  readonly isSystemNotice?: boolean | undefined;
   readonly text: string;
   readonly context?: OrchestrationMessageContext | undefined;
   readonly attachments?: ReadonlyArray<ChatAttachment> | undefined;
+  readonly htmlRenders?: ReadonlyArray<HtmlRenderReference> | undefined;
   readonly createdAt: string;
   readonly completedRun?:
     | {
@@ -166,16 +172,19 @@ export function makeThreadMessageEvents(input: {
     | undefined;
 }): ReadonlyArray<OrchestrationV2DomainEvent> {
   const at = DateTime.makeUnsafe(input.createdAt);
-  const turnItemId = TurnItemId.make(`${input.eventPrefix}:turn-item:${input.messageId}`);
+  const turnItemId =
+    input.turnItemIdOverride ??
+    TurnItemId.make(`${input.eventPrefix}:turn-item:${input.messageId}`);
   const chatAttachments = input.attachments ? [...input.attachments] : [];
   // Give every mirrored message with a run its own monotonic runId so TurnItemPositionStore
   // places user, friend, agent, and live-progress items in strict chronological order (never
   // sorting runless user messages before earlier run-backed messages) and ThreadFeed never folds
   // consecutive messages from different room participants into a work log.
   const messageRunId =
-    input.completedRun || input.role === "assistant"
+    input.runIdOverride ??
+    (input.completedRun || input.role === "assistant"
       ? RunId.make(`${input.eventPrefix}:run:${input.messageId}`)
-      : null;
+      : null);
   const common = {
     id: turnItemId,
     threadId: input.threadId,
@@ -192,59 +201,101 @@ export function makeThreadMessageEvents(input: {
     completedAt: at,
     updatedAt: at,
   };
-  const message: OrchestrationV2ConversationMessage = {
-    createdBy: input.role === "user" ? "user" : "agent",
-    creationSource: "server",
-    id: input.messageId,
-    threadId: input.threadId,
-    runId: messageRunId,
-    nodeId: null,
-    role: input.role,
-    text: input.text,
-    ...(input.context ? { context: input.context } : {}),
-    attachments: chatAttachments,
-    streaming: false,
-    createdAt: at,
-    updatedAt: at,
-  };
-  const turnItem: OrchestrationV2TurnItem =
-    input.role === "user"
-      ? {
-          ...common,
-          createdBy: "user",
-          creationSource: "server",
-          type: "user_message",
-          messageId: input.messageId,
-          inputIntent: "turn_start",
-          text: input.text,
-          ...(input.context ? { context: input.context } : {}),
-          attachments: chatAttachments,
-        }
-      : {
-          ...common,
-          type: "assistant_message",
-          phase: "final_answer",
-          messageId: input.messageId,
-          text: input.text,
-          ...(chatAttachments.length > 0 ? { attachments: chatAttachments } : {}),
-          streaming: false,
-        };
-  const events: Array<OrchestrationV2DomainEvent> = [
-    {
-      id: EventId.make(`${input.eventPrefix}:message:${input.messageId}`),
-      type: "message.updated",
-      threadId: input.threadId,
-      occurredAt: at,
-      payload: message,
-    },
-    {
-      id: EventId.make(`${input.eventPrefix}:turn-item-ev:${input.messageId}`),
+  const events: Array<OrchestrationV2DomainEvent> = [];
+
+  if (input.isSystemNotice) {
+    const noticeItem: OrchestrationV2TurnItem = {
+      ...common,
+      type: "system_notice",
+      level: "info",
+      message: input.text,
+    };
+    events.push({
+      id: EventId.make(`${input.eventPrefix}:notice-ev:${input.messageId}`),
       type: "turn-item.updated",
       threadId: input.threadId,
       occurredAt: at,
-      payload: turnItem,
-    },
-  ];
+      payload: noticeItem,
+    });
+  } else {
+    if (input.htmlRenders && input.htmlRenders.length > 0) {
+      for (let i = 0; i < input.htmlRenders.length; i += 1) {
+        const ref = input.htmlRenders[i]!;
+        const htmlToolId = TurnItemId.make(`${input.eventPrefix}:html:${input.messageId}:${i}`);
+        events.push({
+          id: EventId.make(`${input.eventPrefix}:html-ev:${input.messageId}:${i}`),
+          type: "turn-item.updated",
+          threadId: input.threadId,
+          occurredAt: at,
+          payload: {
+            ...common,
+            id: htmlToolId,
+            ordinal: Math.max(1, input.ordinal - (input.htmlRenders.length - i)),
+            type: "dynamic_tool",
+            toolName: "mcp__t3-code__html_render",
+            title: ref.title,
+            input: { title: ref.title, height: ref.height },
+            output: { htmlRender: ref },
+          },
+        });
+      }
+    }
+
+    const message: OrchestrationV2ConversationMessage = {
+      createdBy: input.role === "user" ? "user" : "agent",
+      creationSource: "server",
+      id: input.messageId,
+      threadId: input.threadId,
+      runId: messageRunId,
+      nodeId: null,
+      role: input.role,
+      text: input.text,
+      ...(input.context ? { context: input.context } : {}),
+      attachments: chatAttachments,
+      streaming: false,
+      createdAt: at,
+      updatedAt: at,
+    };
+    const turnItem: OrchestrationV2TurnItem =
+      input.role === "user"
+        ? {
+            ...common,
+            createdBy: "user",
+            creationSource: "server",
+            type: "user_message",
+            messageId: input.messageId,
+            inputIntent: "turn_start",
+            text: input.text,
+            ...(input.context ? { context: input.context } : {}),
+            attachments: chatAttachments,
+          }
+        : {
+            ...common,
+            type: "assistant_message",
+            phase: "final_answer",
+            messageId: input.messageId,
+            text: input.text,
+            ...(chatAttachments.length > 0 ? { attachments: chatAttachments } : {}),
+            streaming: false,
+          };
+    events.push(
+      {
+        id: EventId.make(`${input.eventPrefix}:message:${input.messageId}`),
+        type: "message.updated",
+        threadId: input.threadId,
+        occurredAt: at,
+        payload: message,
+      },
+      {
+        id: EventId.make(`${input.eventPrefix}:turn-item-ev:${input.messageId}`),
+        type: "turn-item.updated",
+        threadId: input.threadId,
+        occurredAt: at,
+        payload: turnItem,
+      },
+    );
+  }
+
   if (messageRunId !== null && input.completedRun) {
     const runOccurredAt = DateTime.makeUnsafe(
       input.completedRun.occurredAt ?? input.completedRun.completedAt ?? input.createdAt,
@@ -296,6 +347,14 @@ export function makeLiveProgressEvents(input: {
   readonly status: "running" | "completed" | "interrupted";
   readonly startedAt: DateTime.Utc;
   readonly updatedAt: DateTime.Utc;
+  readonly streamingReply?:
+    | {
+        readonly messageId: MessageId;
+        readonly turnItemId: TurnItemId;
+        readonly ordinal: number;
+        readonly text: string;
+      }
+    | undefined;
 }): ReadonlyArray<OrchestrationV2DomainEvent> {
   const isDone = input.status !== "running";
   const turnItemId = TurnItemId.make(`room-live:${input.roomId}:${input.dispatchId}`);
@@ -355,7 +414,66 @@ export function makeLiveProgressEvents(input: {
       updatedAt: input.updatedAt,
     },
   };
-  return [runEvent, itemEvent];
+  const events: Array<OrchestrationV2DomainEvent> = [runEvent, itemEvent];
+  if (input.streamingReply) {
+    const reply = input.streamingReply;
+    const msg: OrchestrationV2ConversationMessage = {
+      createdBy: "agent",
+      creationSource: "server",
+      id: reply.messageId,
+      threadId: input.threadId,
+      runId,
+      nodeId: null,
+      role: "assistant",
+      text: reply.text,
+      attachments: [],
+      streaming: !isDone,
+      createdAt: input.startedAt,
+      updatedAt: input.updatedAt,
+    };
+    const replyItem: OrchestrationV2TurnItem = {
+      id: reply.turnItemId,
+      threadId: input.threadId,
+      runId,
+      nodeId: null,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: reply.ordinal,
+      type: "assistant_message",
+      phase: "final_answer",
+      messageId: reply.messageId,
+      text: reply.text,
+      streaming: !isDone,
+      status: input.status,
+      title: null,
+      startedAt: input.startedAt,
+      completedAt: isDone ? input.updatedAt : null,
+      updatedAt: input.updatedAt,
+    };
+    events.push(
+      {
+        id: EventId.make(
+          `room-live-reply-msg:${input.roomId}:${input.dispatchId}:${input.eventNonce}:${input.tick}`,
+        ),
+        type: "message.updated",
+        threadId: input.threadId,
+        occurredAt: input.updatedAt,
+        payload: msg,
+      },
+      {
+        id: EventId.make(
+          `room-live-reply-item:${input.roomId}:${input.dispatchId}:${input.eventNonce}:${input.tick}`,
+        ),
+        type: "turn-item.updated",
+        threadId: input.threadId,
+        occurredAt: input.updatedAt,
+        payload: replyItem,
+      },
+    );
+  }
+  return events;
 }
 
 interface RoomMirrorRow {
@@ -416,6 +534,22 @@ const make = Effect.gen(function* () {
       hasReasoningText: boolean;
       lastText: string;
       lastTitle: string;
+      streamingMessageId: MessageId | null;
+      streamingTurnItemId: TurnItemId | null;
+      streamingOrdinal: number | null;
+      lastStreamingText: string;
+    }
+  >();
+  // Short-lived handoff map so when `progress(done)` arrives ~50ms before the final agent message,
+  // `syncRoomInternal` still overwrites the live-streamed bubble in place with zero duplicate flash.
+  const recentStreamedReplyByHandle = new Map<
+    string,
+    {
+      readonly messageId: MessageId;
+      readonly turnItemId: TurnItemId;
+      readonly runId: RunId;
+      readonly runOrdinal: number;
+      readonly recordedAtMs: number;
     }
   >();
 
@@ -504,8 +638,27 @@ const make = Effect.gen(function* () {
         status: options.status,
         startedAt: state.startedAt,
         updatedAt: nowUtc,
+        ...(state.streamingMessageId && state.streamingTurnItemId && state.streamingOrdinal !== null
+          ? {
+              streamingReply: {
+                messageId: state.streamingMessageId,
+                turnItemId: state.streamingTurnItemId,
+                ordinal: state.streamingOrdinal,
+                text: state.lastStreamingText,
+              },
+            }
+          : {}),
       });
       yield* eventSink.write({ events }).pipe(Effect.ignore);
+      if (options.status === "completed" && state.streamingMessageId && state.streamingTurnItemId) {
+        recentStreamedReplyByHandle.set(`${state.roomId}:${state.agentHandle.toLowerCase()}`, {
+          messageId: state.streamingMessageId,
+          turnItemId: state.streamingTurnItemId,
+          runId: RunId.make(`room-live-run:${state.roomId}:${state.dispatchId}`),
+          runOrdinal: state.runOrdinal,
+          recordedAtMs: DateTime.toEpochMillis(nowUtc),
+        });
+      }
       liveProgressState.delete(key);
     }
   });
@@ -674,10 +827,32 @@ const make = Effect.gen(function* () {
         });
       }
       const formatted = formatRoomMessageForThread(msg, detail.room.localMemberId);
+      const handleKey =
+        msg.senderType === "agent" && msg.senderHandle
+          ? `${roomId}:${msg.senderHandle.toLowerCase()}`
+          : null;
+      const nowUtc = yield* DateTime.now;
+      let handoff: {
+        readonly messageId: MessageId;
+        readonly turnItemId: TurnItemId;
+        readonly runId: RunId;
+        readonly runOrdinal: number;
+      } | null = null;
+      if (handleKey) {
+        const candidate = recentStreamedReplyByHandle.get(handleKey);
+        if (candidate) {
+          recentStreamedReplyByHandle.delete(handleKey);
+          if (DateTime.toEpochMillis(nowUtc) - candidate.recordedAtMs <= 30_000) {
+            handoff = candidate;
+          }
+        }
+      }
       const overrideId = options?.messageIdByRoomMessageId?.get(msg.id);
-      const messageId = overrideId ?? MessageId.make(`room-mirror:${roomId}:${msg.seq}`);
+      const messageId =
+        overrideId ?? handoff?.messageId ?? MessageId.make(`room-mirror:${roomId}:${msg.seq}`);
       const ordinal = yield* allocateOrdinal(threadId, msg.seq);
       const materializedAttachments: Array<ChatAttachment> = [];
+      const materializedHtmlRenders: Array<HtmlRenderReference> = [];
       if (attachmentsDir && msg.attachments && msg.attachments.length > 0) {
         for (const att of msg.attachments) {
           const media = yield* groupRooms
@@ -688,24 +863,37 @@ const make = Effect.gen(function* () {
             })
             .pipe(Effect.orElseSucceed(() => null));
           if (!media) continue;
-          const chatAtt = materializeRoomImageForThread({
-            attachmentsDir,
-            threadId,
-            attachment: att,
-            bytes: media.bytes,
-          });
-          if (chatAtt) materializedAttachments.push(chatAtt);
+          if (att.mimeType === "text/html" || media.mimeType === "text/html") {
+            const htmlRef = materializeRoomHtmlForThread({
+              attachmentsDir,
+              threadId,
+              attachment: att,
+              bytes: media.bytes,
+            });
+            if (htmlRef) materializedHtmlRenders.push(htmlRef);
+          } else {
+            const chatAtt = materializeRoomImageForThread({
+              attachmentsDir,
+              threadId,
+              attachment: att,
+              bytes: media.bytes,
+            });
+            if (chatAtt) materializedAttachments.push(chatAtt);
+          }
         }
       }
+      const isSystemNotice = msg.senderType === "system";
       const isImagePlaceholder =
         materializedAttachments.length > 0 && msg.text.trim() === "(image)";
-      const displayText = isImagePlaceholder
-        ? formatted.role === "user"
-          ? ""
-          : msg.senderType === "human"
-            ? `**${msg.senderName}:**`
-            : formatAgentHeaderPill(`@${msg.senderHandle ?? msg.senderName}`)
-        : formatted.text;
+      const displayText = isSystemNotice
+        ? msg.text
+        : isImagePlaceholder
+          ? formatted.role === "user"
+            ? ""
+            : msg.senderType === "human"
+              ? `**${msg.senderName}:**`
+              : formatAgentHeaderPill(`@${msg.senderHandle ?? msg.senderName}`)
+          : formatted.text;
       const guestContext: OrchestrationMessageContext | undefined =
         formatted.guestContext && formatted.guestContext.guest
           ? isImagePlaceholder
@@ -722,8 +910,7 @@ const make = Effect.gen(function* () {
       const shouldRecordUnreadCompletion =
         msg.senderType === "agent" ||
         (msg.senderType === "human" && msg.senderId !== detail.room.localMemberId);
-      const runOrdinal = yield* allocateRunOrdinal(threadId);
-      const nowUtc = yield* DateTime.now;
+      const runOrdinal = handoff?.runOrdinal ?? (yield* allocateRunOrdinal(threadId));
       const msgUtc = DateTime.makeUnsafe(msg.createdAt);
       // Clamp live arrivals up to local now so peer clock skew never hides the unread indicator.
       const effectiveAt =
@@ -737,14 +924,19 @@ const make = Effect.gen(function* () {
         occurredAt: effectiveAt,
       };
       const events = makeThreadMessageEvents({
-        eventPrefix: "room-mirror",
+        eventPrefix: handoff ? `room-mirror-final-${msg.seq}` : "room-mirror",
         threadId,
         messageId,
+        ...(handoff
+          ? { turnItemIdOverride: handoff.turnItemId, runIdOverride: handoff.runId }
+          : {}),
         ordinal,
         role: formatted.role,
+        ...(isSystemNotice ? { isSystemNotice: true } : {}),
         text: displayText,
         ...(guestContext ? { context: guestContext } : {}),
         ...(materializedAttachments.length > 0 ? { attachments: materializedAttachments } : {}),
+        ...(materializedHtmlRenders.length > 0 ? { htmlRenders: materializedHtmlRenders } : {}),
         createdAt: msg.createdAt,
         completedRun,
       });
@@ -831,6 +1023,10 @@ const make = Effect.gen(function* () {
         hasReasoningText: false,
         lastText: "",
         lastTitle: `@${progress.agentHandle}: Thinking...`,
+        streamingMessageId: null,
+        streamingTurnItemId: null,
+        streamingOrdinal: null,
+        lastStreamingText: "",
       };
       liveProgressState.set(key, state);
     }
@@ -857,6 +1053,30 @@ const make = Effect.gen(function* () {
     state.lastText = bodyText;
     state.lastTitle = title;
 
+    const incomingStreamText = progress.streamingText ?? "";
+    if (!isDone && incomingStreamText.trim().length > 0) {
+      if (!state.streamingMessageId) {
+        state.streamingMessageId = MessageId.make(
+          `room-live-reply:${roomId}:${progress.dispatchId}`,
+        );
+        state.streamingTurnItemId = TurnItemId.make(
+          `room-live-reply-ti:${roomId}:${progress.dispatchId}`,
+        );
+        state.streamingOrdinal = yield* allocateOrdinal(threadId);
+      }
+      state.lastStreamingText = `${formatAgentHeaderPill(`@${progress.agentHandle}`)}\n\n${incomingStreamText}`;
+    }
+
+    const streamingReply =
+      state.streamingMessageId && state.streamingTurnItemId && state.streamingOrdinal !== null
+        ? {
+            messageId: state.streamingMessageId,
+            turnItemId: state.streamingTurnItemId,
+            ordinal: state.streamingOrdinal,
+            text: state.lastStreamingText,
+          }
+        : undefined;
+
     const events = makeLiveProgressEvents({
       roomId,
       dispatchId: progress.dispatchId,
@@ -871,9 +1091,19 @@ const make = Effect.gen(function* () {
       status: isDone ? "completed" : "running",
       startedAt: state.startedAt,
       updatedAt: at,
+      ...(streamingReply ? { streamingReply } : {}),
     });
     yield* eventSink.write({ events }).pipe(Effect.ignore);
     if (isDone) {
+      if (state.streamingMessageId && state.streamingTurnItemId) {
+        recentStreamedReplyByHandle.set(`${roomId}:${progress.agentHandle.toLowerCase()}`, {
+          messageId: state.streamingMessageId,
+          turnItemId: state.streamingTurnItemId,
+          runId: RunId.make(`room-live-run:${roomId}:${progress.dispatchId}`),
+          runOrdinal: state.runOrdinal,
+          recordedAtMs: DateTime.toEpochMillis(nowUtc),
+        });
+      }
       liveProgressState.delete(key);
     }
   });

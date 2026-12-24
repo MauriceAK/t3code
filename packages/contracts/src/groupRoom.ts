@@ -94,11 +94,19 @@ export const GroupRoomAgent = Schema.Struct({
 });
 export type GroupRoomAgent = typeof GroupRoomAgent.Type;
 
+export const GroupRoomHtmlRenderMeta = Schema.Struct({
+  title: TrimmedNonEmptyString,
+  height: Schema.Number,
+  heights: Schema.optionalKey(Schema.Array(Schema.Tuple([Schema.Int, Schema.Int]))),
+});
+export type GroupRoomHtmlRenderMeta = typeof GroupRoomHtmlRenderMeta.Type;
+
 export const GroupRoomAttachment = Schema.Struct({
   id: TrimmedNonEmptyString,
   name: TrimmedNonEmptyString,
   mimeType: TrimmedNonEmptyString,
   sizeBytes: NonNegativeInt,
+  htmlRender: Schema.optionalKey(GroupRoomHtmlRenderMeta),
 });
 export type GroupRoomAttachment = typeof GroupRoomAttachment.Type;
 
@@ -106,6 +114,7 @@ export const GroupRoomAttachmentUpload = Schema.Struct({
   name: TrimmedNonEmptyString,
   mimeType: TrimmedNonEmptyString,
   dataBase64: TrimmedNonEmptyString,
+  htmlRender: Schema.optionalKey(GroupRoomHtmlRenderMeta),
 });
 export type GroupRoomAttachmentUpload = typeof GroupRoomAttachmentUpload.Type;
 
@@ -312,6 +321,7 @@ export const GroupRoomAgentProgress = Schema.Struct({
   phase: GroupRoomAgentProgressPhase,
   summary: Schema.NullOr(Schema.String),
   reasoningText: Schema.NullOr(Schema.String),
+  streamingText: Schema.optionalKey(Schema.NullOr(Schema.String)),
   updatedAt: IsoDateTime,
 });
 export type GroupRoomAgentProgress = typeof GroupRoomAgentProgress.Type;
@@ -451,6 +461,7 @@ export const GroupRoomPeerMessageRequest = Schema.Union([
     phase: GroupRoomAgentProgressPhase,
     summary: Schema.NullOr(Schema.String),
     reasoningText: Schema.NullOr(Schema.String),
+    streamingText: Schema.optionalKey(Schema.NullOr(Schema.String)),
   }),
 ]);
 export type GroupRoomPeerMessageRequest = typeof GroupRoomPeerMessageRequest.Type;
