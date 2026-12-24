@@ -879,6 +879,15 @@ const make = Effect.gen(function* () {
   });
 
   const start = Effect.fn("GroupRoomThreadBridge.start")(function* () {
+    // Hide any previously created room agent backing threads from user-facing thread lists.
+    yield* sql`
+      UPDATE orchestration_v2_projection_threads
+      SET payload_json = json_set(payload_json, '$.lineage.workflowStep', json('true'))
+      WHERE thread_id IN (
+        SELECT backing_thread_id FROM group_rooms WHERE backing_thread_id IS NOT NULL
+      )
+        AND COALESCE(json_extract(payload_json, '$.lineage.workflowStep'), 0) != 1
+    `.pipe(Effect.ignore);
     yield* syncAllRooms.pipe(Effect.ignore);
     yield* Stream.runForEach(groupRooms.events, (event) => {
       if (event.type === "agent_progress" && event.roomId !== null && event.progress) {

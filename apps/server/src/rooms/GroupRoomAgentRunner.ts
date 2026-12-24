@@ -569,6 +569,7 @@ const makeFromOrchestration = Effect.gen(function* () {
                   projectId: input.projectId!,
                   title: `Room: ${input.roomTitle} (@${input.agentHandle})`,
                   titleRenamed: true,
+                  hiddenInThreadList: true,
                   modelSelection: input.modelSelection!,
                   runtimeMode: input.runtimeMode,
                   interactionMode: "default",
