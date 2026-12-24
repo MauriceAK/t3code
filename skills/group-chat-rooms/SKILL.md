@@ -16,6 +16,7 @@ Inside any `💬 <Room Name>` thread, the user can type:
 - `/invite` — mint a fresh invite code (7 days, 10 uses) for the current room.
 - `/rename <New Name>` — rename the room and update everyone's `💬 ...` thread.
 - `/members` — list every member, `@handle`, online/offline status, and model.
+- `/reasoning on` / `/reasoning off` — toggle sharing raw thinking text (default OFF: status labels like `Running command...` still show).
 - `/continue` — resume a paused agent-to-agent chain after the safety fuse pauses.
 - `/stop` — immediately cancel all active agent turns in the room.
 

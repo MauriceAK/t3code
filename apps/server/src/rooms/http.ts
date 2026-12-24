@@ -16,6 +16,7 @@ import * as HttpIncomingMessage from "effect/http/HttpIncomingMessage";
 
 import { eventStreamResponse } from "../eventStreamResponse.ts";
 import * as GroupRoomService from "./GroupRoomService.ts";
+import { ROOM_MEDIA_MAX_BYTES } from "./roomMedia.ts";
 
 const NO_STORE = { "cache-control": "no-store" };
 const MAX_BODY_BYTES = 256 * 1024;
@@ -170,4 +171,77 @@ const controlRoute = HttpRouter.add(
   }).pipe(Effect.catchTags({ GroupRoomError: errorResponse })),
 );
 
-export const layer = Layer.mergeAll(joinRoute, streamRoute, messagesRoute, controlRoute);
+const uploadMediaRoute = HttpRouter.add(
+  "POST",
+  `${GROUP_ROOM_PEER_ROUTE_PREFIX}/media`,
+  Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    const token = yield* bearerToken;
+    const rawRoomId = request.headers["x-room-id"];
+    const fileName = request.headers["x-file-name"] ?? "image.png";
+    const mimeType = request.headers["content-type"] ?? "image/png";
+    if (!token || !rawRoomId) {
+      return yield* HttpServerResponse.json(
+        { reason: "unauthorized", message: "Missing Bearer token or x-room-id header." },
+        { status: 401, headers: NO_STORE },
+      );
+    }
+    if (Number(request.headers["content-length"] ?? "0") > ROOM_MEDIA_MAX_BYTES) {
+      return yield* new GroupRoomError({
+        reason: "invalid_request",
+        detail: "Image exceeds maximum allowed size (6 MiB).",
+      });
+    }
+    const arrayBuffer = yield* request.arrayBuffer.pipe(
+      Effect.provideService(HttpIncomingMessage.MaxBodySize, ByteSize.bytes(ROOM_MEDIA_MAX_BYTES)),
+      mapInvalidRequest("Failed to read uploaded image body."),
+    );
+    const rooms = yield* GroupRoomService.GroupRoomService;
+    const uploaded = yield* rooms.uploadPeerMedia({
+      memberToken: token,
+      roomId: GroupRoomId.make(rawRoomId),
+      name: fileName,
+      mimeType,
+      bytes: new Uint8Array(arrayBuffer),
+    });
+    return yield* HttpServerResponse.json(uploaded, { status: 200, headers: NO_STORE });
+  }).pipe(Effect.catchTags({ GroupRoomError: errorResponse })),
+);
+
+const downloadMediaRoute = HttpRouter.add(
+  "GET",
+  `${GROUP_ROOM_PEER_ROUTE_PREFIX}/media`,
+  Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    const token = yield* bearerToken;
+    const params = new URLSearchParams(request.url.split("?", 2)[1] ?? "");
+    const rawRoomId = params.get("roomId");
+    const attachmentId = params.get("id");
+    if (!token || !rawRoomId || !attachmentId) {
+      return yield* HttpServerResponse.json(
+        { reason: "unauthorized", message: "Missing Bearer token, roomId, or id." },
+        { status: 401, headers: NO_STORE },
+      );
+    }
+    const rooms = yield* GroupRoomService.GroupRoomService;
+    const media = yield* rooms.downloadPeerMedia({
+      memberToken: token,
+      roomId: GroupRoomId.make(rawRoomId),
+      attachmentId,
+    });
+    return HttpServerResponse.uint8Array(media.bytes, {
+      status: 200,
+      contentType: media.mimeType,
+      headers: { "cache-control": "private, max-age=3600" },
+    });
+  }).pipe(Effect.catchTags({ GroupRoomError: errorResponse })),
+);
+
+export const layer = Layer.mergeAll(
+  joinRoute,
+  streamRoute,
+  messagesRoute,
+  controlRoute,
+  uploadMediaRoute,
+  downloadMediaRoute,
+);

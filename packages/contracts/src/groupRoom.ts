@@ -94,6 +94,21 @@ export const GroupRoomAgent = Schema.Struct({
 });
 export type GroupRoomAgent = typeof GroupRoomAgent.Type;
 
+export const GroupRoomAttachment = Schema.Struct({
+  id: TrimmedNonEmptyString,
+  name: TrimmedNonEmptyString,
+  mimeType: TrimmedNonEmptyString,
+  sizeBytes: NonNegativeInt,
+});
+export type GroupRoomAttachment = typeof GroupRoomAttachment.Type;
+
+export const GroupRoomAttachmentUpload = Schema.Struct({
+  name: TrimmedNonEmptyString,
+  mimeType: TrimmedNonEmptyString,
+  dataBase64: TrimmedNonEmptyString,
+});
+export type GroupRoomAttachmentUpload = typeof GroupRoomAttachmentUpload.Type;
+
 export const GroupRoomMessage = Schema.Struct({
   id: GroupRoomMessageId,
   seq: NonNegativeInt,
@@ -103,6 +118,7 @@ export const GroupRoomMessage = Schema.Struct({
   senderHandle: Schema.NullOr(Schema.String),
   text: Schema.String,
   mentions: Schema.Array(Schema.String),
+  attachments: Schema.optionalKey(Schema.Array(GroupRoomAttachment)),
   chainId: Schema.NullOr(Schema.String),
   hopCount: NonNegativeInt,
   truncated: Schema.optionalKey(Schema.Boolean),
@@ -223,6 +239,7 @@ export const GroupRoomSendMessageInput = Schema.Struct({
   roomId: GroupRoomId,
   text: GroupRoomMessageText,
   clientMessageId: Schema.optionalKey(GroupRoomClientMessageId),
+  attachments: Schema.optionalKey(Schema.Array(GroupRoomAttachmentUpload)),
 });
 export type GroupRoomSendMessageInput = typeof GroupRoomSendMessageInput.Type;
 
@@ -266,6 +283,7 @@ export const GroupRoomUpdateLocalAgentInput = Schema.Struct({
   projectId: Schema.optionalKey(Schema.NullOr(ProjectId)),
   modelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
   runtimeMode: Schema.optionalKey(RuntimeMode),
+  shareReasoning: Schema.optionalKey(Schema.Boolean),
 });
 export type GroupRoomUpdateLocalAgentInput = typeof GroupRoomUpdateLocalAgentInput.Type;
 
@@ -411,12 +429,14 @@ export const GroupRoomPeerMessageRequest = Schema.Union([
     roomId: GroupRoomId,
     text: GroupRoomMessageText,
     clientMessageId: Schema.optionalKey(GroupRoomClientMessageId),
+    attachments: Schema.optionalKey(Schema.Array(GroupRoomAttachment)),
   }),
   Schema.Struct({
     kind: Schema.Literal("agent_reply"),
     roomId: GroupRoomId,
     dispatchId: GroupRoomDispatchId,
     text: Schema.String,
+    attachments: Schema.optionalKey(Schema.Array(GroupRoomAttachment)),
   }),
   Schema.Struct({
     kind: Schema.Literal("agent_error"),

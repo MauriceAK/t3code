@@ -24,6 +24,8 @@ import * as Layer from "effect/Layer";
 
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import * as ServerConfig from "../config.ts";
+import { extractLocalImagesFromReply, type RoomRawImage } from "./roomMedia.ts";
 
 export interface GroupRoomAgentProgressUpdate {
   readonly phase: GroupRoomAgentProgressPhase;
@@ -56,11 +58,13 @@ export interface GroupRoomAgentRunInput {
     readonly runId: RunId | null;
   }) => Effect.Effect<void>;
   readonly onProgress?: (progress: GroupRoomAgentProgressUpdate) => Effect.Effect<void>;
+  readonly shareReasoning?: boolean;
 }
 
 export interface GroupRoomAgentRunResult {
   readonly text: string;
   readonly backingThreadId: ThreadId | null;
+  readonly attachments?: ReadonlyArray<RoomRawImage>;
 }
 
 export interface GroupRoomAgentCancelInput {
@@ -112,6 +116,7 @@ function summarizeTurnItemActivity(item: OrchestrationV2TurnItem): string | null
 function extractProgressFromTurnItems(
   turnItems: ReadonlyArray<OrchestrationV2TurnItem>,
   runId: RunId | null,
+  shareReasoning: boolean,
 ): GroupRoomAgentProgressUpdate | null {
   const relevant = runId === null ? turnItems : turnItems.filter((item) => item.runId === runId);
   if (relevant.length === 0) return null;
@@ -121,7 +126,7 @@ function extractProgressFromTurnItems(
   let phase: GroupRoomAgentProgressPhase = "thinking";
 
   for (const item of relevant) {
-    if (item.type === "reasoning" && item.text.trim().length > 0) {
+    if (shareReasoning && item.type === "reasoning" && item.text.trim().length > 0) {
       reasoningParts.push(item.text.trim());
     }
     const label = summarizeTurnItemActivity(item);
@@ -137,9 +142,9 @@ function extractProgressFromTurnItems(
 
   const combinedReasoning = reasoningParts.join("\n\n").trim();
   const clippedReasoning =
-    combinedReasoning.length > PROGRESS_REASONING_MAX_CHARS
+    shareReasoning && combinedReasoning.length > PROGRESS_REASONING_MAX_CHARS
       ? `${combinedReasoning.slice(0, PROGRESS_REASONING_MAX_CHARS)}...`
-      : combinedReasoning.length > 0
+      : shareReasoning && combinedReasoning.length > 0
         ? combinedReasoning
         : null;
 
@@ -707,7 +712,11 @@ const makeFromOrchestration = Effect.gen(function* () {
                 .getThreadRecords(threadId, ["turnItems"])
                 .pipe(Effect.result);
               if (polled._tag !== "Success") continue;
-              const extracted = extractProgressFromTurnItems(polled.success.turnItems ?? [], runId);
+              const extracted = extractProgressFromTurnItems(
+                polled.success.turnItems ?? [],
+                runId,
+                input.shareReasoning === true,
+              );
               if (extracted !== null) {
                 yield* emitProgress(extracted);
               }
@@ -886,12 +895,25 @@ const makeFromOrchestration = Effect.gen(function* () {
     );
     const latestAssistant = assistantMessages.at(-1);
     const rawReply = latestAssistant?.text ?? "";
+    const serverConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+    const extracted = extractLocalImagesFromReply({
+      text: rawReply,
+      attachments: latestAssistant?.attachments,
+      attachmentsDir: serverConfig._tag === "Some" ? serverConfig.value.attachmentsDir : null,
+    });
     // Preserve leading spaces/tabs so indented Markdown code blocks in agent replies are not stripped.
-    const replyText = rawReply.trim().length > 0 ? rawReply.replace(/\s+$/, "") : "";
+    const replyText =
+      extracted.cleanedText.trim().length > 0 ? extracted.cleanedText.replace(/\s+$/, "") : "";
 
     return {
-      text: replyText.length > 0 ? replyText : "(Completed with no text output.)",
+      text:
+        replyText.length > 0
+          ? replyText
+          : extracted.images.length > 0
+            ? ""
+            : "(Completed with no text output.)",
       backingThreadId: threadId,
+      ...(extracted.images.length > 0 ? { attachments: extracted.images } : {}),
     };
   });
 

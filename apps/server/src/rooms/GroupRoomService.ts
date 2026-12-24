@@ -8,6 +8,7 @@ import {
   GROUP_ROOM_INVITE_PREFIX,
   GROUP_ROOM_PEER_ROUTE_PREFIX,
   GroupRoomAgentId,
+  GroupRoomAttachment,
   GroupRoomDispatchId,
   GroupRoomError,
   GroupRoomId,
@@ -71,7 +72,17 @@ import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { base64UrlDecodeUtf8, base64UrlEncode } from "../auth/utils.ts";
+import * as ServerConfig from "../config.ts";
 import * as GroupRoomAgentRunner from "./GroupRoomAgentRunner.ts";
+import {
+  fallbackRoomMediaRoot,
+  normalizeImageMimeType,
+  readRoomMediaFile,
+  ROOM_MEDIA_MAX_BYTES,
+  ROOM_MEDIA_MAX_PER_MESSAGE,
+  saveRoomMediaFile,
+  type RoomRawImage,
+} from "./roomMedia.ts";
 import { buildRoomAgentPrompt, normalizeAgentHandle, routeRoomMessage } from "./roomRouter.ts";
 
 const PEER_QUEUE_CAPACITY = 64;
@@ -106,6 +117,7 @@ interface RoomRow {
   readonly local_project_id: string | null;
   readonly local_model_selection_json: string | null;
   readonly local_runtime_mode: string;
+  readonly share_reasoning: number;
   readonly backing_thread_id: string | null;
   readonly policy_json: string;
   readonly policy_version: number;
@@ -169,6 +181,7 @@ interface MessageRow {
   readonly sender_handle: string | null;
   readonly text: string;
   readonly mentions_json: string;
+  readonly attachments_json?: string;
   readonly chain_id: string | null;
   readonly hop_count: number;
   readonly created_at: string;
@@ -193,6 +206,7 @@ interface PeerOutboxRow {
   readonly dispatch_id: string;
   readonly kind: "agent_reply" | "agent_error";
   readonly payload_text: string;
+  readonly attachments_json?: string;
   readonly created_at: string;
 }
 
@@ -758,6 +772,34 @@ function parseStoredRuntimeMode(raw: string): RuntimeMode {
   return decoded._tag === "Some" ? decoded.value : "approval-required";
 }
 
+const decodeAttachmentsJson = Schema.decodeUnknownOption(
+  Schema.fromJsonString(Schema.Array(GroupRoomAttachment)),
+);
+const encodeAttachmentsJson = Schema.encodeSync(
+  Schema.fromJsonString(Schema.Array(GroupRoomAttachment)),
+);
+const decodeUploadedAttachmentJson = Schema.decodeUnknownOption(
+  Schema.fromJsonString(GroupRoomAttachment),
+);
+
+function parseJsonAttachments(raw: string | undefined): ReadonlyArray<GroupRoomAttachment> {
+  if (!raw || raw === "[]") return [];
+  const decoded = decodeAttachmentsJson(raw);
+  return decoded._tag === "Some" ? decoded.value : [];
+}
+
+function decodeBase64Bytes(dataBase64: string): Uint8Array | null {
+  try {
+    const cleaned = dataBase64.replace(/^data:[^;]+;base64,/i, "").trim();
+    const buf = Buffer.from(cleaned, "base64");
+    return buf.byteLength > 0 && buf.byteLength <= ROOM_MEDIA_MAX_BYTES
+      ? new Uint8Array(buf)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
 export class GroupRoomService extends Context.Service<
   GroupRoomService,
   {
@@ -816,6 +858,23 @@ export class GroupRoomService extends Context.Service<
       },
       GroupRoomError
     >;
+    readonly uploadPeerMedia: (input: {
+      readonly memberToken: string;
+      readonly roomId: GroupRoomId;
+      readonly name: string;
+      readonly mimeType: string;
+      readonly bytes: Uint8Array;
+    }) => Effect.Effect<GroupRoomAttachment, GroupRoomError>;
+    readonly downloadPeerMedia: (input: {
+      readonly memberToken: string;
+      readonly roomId: GroupRoomId;
+      readonly attachmentId: string;
+    }) => Effect.Effect<{ readonly bytes: Uint8Array; readonly mimeType: string }, GroupRoomError>;
+    readonly readRoomMedia: (input: {
+      readonly roomId: GroupRoomId;
+      readonly attachmentId: string;
+      readonly mimeType: string;
+    }) => Effect.Effect<{ readonly bytes: Uint8Array; readonly mimeType: string } | null>;
   }
 >()("t3/rooms/GroupRoomService") {}
 
@@ -824,6 +883,11 @@ const make = Effect.gen(function* () {
   const httpClient = yield* HttpClient.HttpClient;
   const agentRunner = yield* GroupRoomAgentRunner.GroupRoomAgentRunner;
   const serviceScope = yield* Scope.Scope;
+  const serverConfigOpt = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+  const mediaAttachmentsDir =
+    serverConfigOpt._tag === "Some"
+      ? serverConfigOpt.value.attachmentsDir
+      : fallbackRoomMediaRoot();
 
   const uiPubSub = yield* PubSub.unbounded<GroupRoomEvent>();
 
@@ -1053,19 +1117,23 @@ const make = Effect.gen(function* () {
       online: memberOnlineById.get(row.owner_member_id) ?? false,
     }));
 
-    const messages: Array<GroupRoomMessage> = messageRows.map((row) => ({
-      id: GroupRoomMessageId.make(row.id),
-      seq: row.seq,
-      senderType: row.sender_type,
-      senderId: row.sender_id,
-      senderName: row.sender_name,
-      senderHandle: row.sender_handle,
-      text: row.text,
-      mentions: [...parseJsonStringArray(row.mentions_json)],
-      chainId: row.chain_id,
-      hopCount: row.hop_count,
-      createdAt: row.created_at,
-    }));
+    const messages: Array<GroupRoomMessage> = messageRows.map((row) => {
+      const attachments = parseJsonAttachments(row.attachments_json);
+      return {
+        id: GroupRoomMessageId.make(row.id),
+        seq: row.seq,
+        senderType: row.sender_type,
+        senderId: row.sender_id,
+        senderName: row.sender_name,
+        senderHandle: row.sender_handle,
+        text: row.text,
+        mentions: [...parseJsonStringArray(row.mentions_json)],
+        ...(attachments.length > 0 ? { attachments: [...attachments] } : {}),
+        chainId: row.chain_id,
+        hopCount: row.hop_count,
+        createdAt: row.created_at,
+      };
+    });
 
     const agentById = new Map<string, GroupRoomAgent>(agents.map((agent) => [agent.id, agent]));
     const resolvedChainState =
@@ -1654,6 +1722,7 @@ const make = Effect.gen(function* () {
     readonly senderHandle: string | null;
     readonly text: string;
     readonly mentions: ReadonlyArray<string>;
+    readonly attachments?: ReadonlyArray<GroupRoomAttachment> | undefined;
     readonly chainId: string | null;
     readonly hopCount: number;
     readonly clientMessageId?: string | undefined;
@@ -1663,15 +1732,19 @@ const make = Effect.gen(function* () {
     const messageId = GroupRoomMessageId.make(`rmsg-${yield* randomUuidV4}`);
     const createdAt = yield* nowIso;
     const mentionsJson = encodeStringArrayJson(input.mentions);
+    const attachmentsJson =
+      input.attachments && input.attachments.length > 0
+        ? encodeAttachmentsJson([...input.attachments].slice(0, ROOM_MEDIA_MAX_PER_MESSAGE))
+        : "[]";
     const clientMessageId = input.clientMessageId ?? null;
     yield* sql`
       INSERT INTO group_room_messages (
         room_id, seq, id, sender_type, sender_id, sender_name, sender_handle,
-        text, mentions_json, chain_id, hop_count, client_message_id, created_at
+        text, mentions_json, attachments_json, chain_id, hop_count, client_message_id, created_at
       ) VALUES (
         ${input.roomId}, ${seq}, ${messageId}, ${input.senderType}, ${input.senderId},
         ${input.senderName}, ${input.senderHandle}, ${input.text},
-        ${mentionsJson}, ${input.chainId}, ${input.hopCount}, ${clientMessageId}, ${createdAt}
+        ${mentionsJson}, ${attachmentsJson}, ${input.chainId}, ${input.hopCount}, ${clientMessageId}, ${createdAt}
       )
     `.pipe(sqlError("Failed to persist room message."));
     yield* sql`
@@ -1796,7 +1869,47 @@ const make = Effect.gen(function* () {
     readonly dispatchId: GroupRoomDispatchId;
     readonly text: string;
     readonly backingThreadId?: ThreadId | null;
+    readonly attachments?: ReadonlyArray<GroupRoomAttachment> | undefined;
   }) => Effect.Effect<void, GroupRoomError>;
+
+  const uploadImageToHostPeer = Effect.fnUntraced(function* (input: {
+    readonly hostUrl: string;
+    readonly memberToken: string;
+    readonly roomId: GroupRoomId;
+    readonly name: string;
+    readonly mimeType: string;
+    readonly bytes: Uint8Array;
+  }) {
+    const validatedOrigin = validateRoomHostUrl(input.hostUrl);
+    if (!validatedOrigin) return null;
+    const uploadReq = HttpClientRequest.post(
+      `${validatedOrigin}${GROUP_ROOM_PEER_ROUTE_PREFIX}/media`,
+    ).pipe(
+      HttpClientRequest.setHeader("authorization", `Bearer ${input.memberToken}`),
+      HttpClientRequest.setHeader("x-room-id", input.roomId),
+      HttpClientRequest.setHeader("x-file-name", input.name),
+      HttpClientRequest.bodyUint8Array(input.bytes, input.mimeType),
+    );
+    const bodyText = yield* Effect.scoped(
+      Effect.gen(function* () {
+        const res = yield* httpClient.execute(uploadReq).pipe(Effect.timeout(PEER_POST_TIMEOUT));
+        if (res.status < 200 || res.status >= 300) return null;
+        return yield* res.text;
+      }),
+    ).pipe(Effect.orElseSucceed(() => null));
+    if (bodyText === null) return null;
+    const parsed = decodeUploadedAttachmentJson(bodyText);
+    if (parsed._tag !== "Some") return null;
+    saveRoomMediaFile({
+      attachmentsDir: mediaAttachmentsDir,
+      roomId: input.roomId,
+      id: parsed.value.id,
+      name: parsed.value.name,
+      mimeType: parsed.value.mimeType,
+      bytes: input.bytes,
+    });
+    return parsed.value;
+  });
 
   let failHostDispatchFn: (input: {
     readonly roomId: GroupRoomId;
@@ -1839,6 +1952,7 @@ const make = Effect.gen(function* () {
     let needsRetry = false;
     for (const item of pending) {
       const dispatchId = GroupRoomDispatchId.make(item.dispatch_id);
+      const itemAttachments = parseJsonAttachments(item.attachments_json);
       const body: GroupRoomPeerMessageRequest =
         item.kind === "agent_reply"
           ? {
@@ -1846,6 +1960,7 @@ const make = Effect.gen(function* () {
               roomId,
               dispatchId,
               text: item.payload_text,
+              ...(itemAttachments.length > 0 ? { attachments: [...itemAttachments] } : {}),
             }
           : {
               kind: "agent_error",
@@ -2080,6 +2195,7 @@ const make = Effect.gen(function* () {
                 : null,
           modelSelection: parseStoredModelSelection(room.local_model_selection_json),
           runtimeMode: parseStoredRuntimeMode(room.local_runtime_mode),
+          shareReasoning: room.share_reasoning === 1,
           backingThreadId: room.backing_thread_id ? ThreadId.make(room.backing_thread_id) : null,
         };
 
@@ -2357,6 +2473,7 @@ const make = Effect.gen(function* () {
         onTurnStarted,
         onInterruptFailed,
         onProgress,
+        shareReasoning: launchConfig.shareReasoning,
       });
 
       if (entry.cancelled) return;
@@ -2391,6 +2508,48 @@ const make = Effect.gen(function* () {
         return false;
       });
 
+      const storeOrUploadImages = Effect.fn("GroupRoomService.storeOrUploadImages")(function* (
+        images: ReadonlyArray<RoomRawImage>,
+      ) {
+        const stored: Array<GroupRoomAttachment> = [];
+        const limited = images.slice(0, ROOM_MEDIA_MAX_PER_MESSAGE);
+        if (limited.length === 0) return stored;
+        if (launchConfig.roomRole === "host") {
+          for (const img of limited) {
+            const saved = saveRoomMediaFile({
+              attachmentsDir: mediaAttachmentsDir,
+              roomId: dispatch.roomId,
+              name: img.name,
+              mimeType: img.mimeType,
+              bytes: img.bytes,
+            });
+            if (saved) stored.push(saved);
+          }
+          return stored;
+        }
+        const roomRow = yield* loadRoomRow(dispatch.roomId).pipe(Effect.option);
+        if (roomRow._tag !== "Some" || !roomRow.value.host_url || !roomRow.value.member_token) {
+          return stored;
+        }
+        for (const img of limited) {
+          const uploaded = yield* uploadImageToHostPeer({
+            hostUrl: roomRow.value.host_url,
+            memberToken: roomRow.value.member_token,
+            roomId: dispatch.roomId,
+            name: img.name,
+            mimeType: img.mimeType,
+            bytes: img.bytes,
+          });
+          if (uploaded) stored.push(uploaded);
+        }
+        return stored;
+      });
+
+      const replyAttachments =
+        result.attachments && result.attachments.length > 0
+          ? yield* storeOrUploadImages(result.attachments).pipe(Effect.orElseSucceed(() => []))
+          : [];
+
       if (launchConfig.roomRole === "host") {
         // Host-local completion commits group_room_dispatches, group_room_local_dispatches,
         // backing_thread_id, and the room reply in a single atomic transaction, retrying
@@ -2401,9 +2560,12 @@ const make = Effect.gen(function* () {
             dispatchId: dispatch.dispatchId,
             text: result.text,
             backingThreadId: result.backingThreadId,
+            ...(replyAttachments.length > 0 ? { attachments: replyAttachments } : {}),
           }),
         );
       } else {
+        const replyAttachmentsJson =
+          replyAttachments.length > 0 ? encodeAttachmentsJson(replyAttachments) : "[]";
         const committedJoined = yield* retryTerminalCommit(
           withRoomLock(
             dispatch.roomId,
@@ -2428,9 +2590,9 @@ const make = Effect.gen(function* () {
                 }
                 yield* sql`
                   INSERT OR REPLACE INTO group_room_peer_outbox (
-                    room_id, dispatch_id, kind, payload_text, created_at
+                    room_id, dispatch_id, kind, payload_text, attachments_json, created_at
                   ) VALUES (
-                    ${dispatch.roomId}, ${dispatch.dispatchId}, 'agent_reply', ${clampedReplyText}, ${now}
+                    ${dispatch.roomId}, ${dispatch.dispatchId}, 'agent_reply', ${clampedReplyText}, ${replyAttachmentsJson}, ${now}
                   )
                 `.pipe(sqlError("Failed to enqueue peer reply in outbox."));
               }),
@@ -2707,6 +2869,7 @@ const make = Effect.gen(function* () {
     readonly senderHandle: string | null;
     readonly senderAgentId: GroupRoomAgentId | null;
     readonly text: string;
+    readonly attachments?: ReadonlyArray<GroupRoomAttachment> | undefined;
     readonly chainIdOverride?: string | null;
     readonly clientMessageId?: string | undefined;
   }) {
@@ -2773,6 +2936,9 @@ const make = Effect.gen(function* () {
       senderHandle: input.senderHandle,
       text: input.text,
       mentions: decision.mentions,
+      ...(input.attachments && input.attachments.length > 0
+        ? { attachments: input.attachments }
+        : {}),
       chainId: decision.chainId,
       hopCount: decision.hopCount,
       clientMessageId: input.clientMessageId,
@@ -2862,6 +3028,7 @@ const make = Effect.gen(function* () {
     readonly dispatchId: GroupRoomDispatchId;
     readonly text: string;
     readonly backingThreadId?: ThreadId | null;
+    readonly attachments?: ReadonlyArray<GroupRoomAttachment> | undefined;
   }) {
     yield* Effect.uninterruptible(
       Effect.gen(function* () {
@@ -2922,7 +3089,10 @@ const make = Effect.gen(function* () {
                 WHERE room_id = ${input.roomId} AND id = ${agent.id}
               `.pipe(sqlError("Failed to update completing agent status."));
 
-              if (input.text.trim().length === 0) {
+              if (
+                input.text.trim().length === 0 &&
+                (!input.attachments || input.attachments.length === 0)
+              ) {
                 yield* sql`
                   UPDATE group_rooms
                   SET state_version = state_version + 1, updated_at = ${completedAt}
@@ -2942,6 +3112,9 @@ const make = Effect.gen(function* () {
                 senderHandle: agent.handle,
                 senderAgentId: GroupRoomAgentId.make(agent.id),
                 text: replyText,
+                ...(input.attachments && input.attachments.length > 0
+                  ? { attachments: input.attachments }
+                  : {}),
                 chainIdOverride: dispatch.chain_id,
               });
               return { beforeSeq, outbox: routed.outbox };
@@ -3622,16 +3795,20 @@ const make = Effect.gen(function* () {
     }
     for (const message of input.messages) {
       const isTruncated = message.truncated === true ? 1 : 0;
+      const attachmentsJson =
+        message.attachments && message.attachments.length > 0
+          ? encodeAttachmentsJson(message.attachments)
+          : "[]";
       // Never let a truncated snapshot copy downgrade a complete cached message for the same
       // id/seq, even if the truncation suffix makes raw byte length longer than the full text.
       yield* sql`
         INSERT INTO group_room_messages (
           room_id, seq, id, sender_type, sender_id, sender_name, sender_handle,
-          text, mentions_json, chain_id, hop_count, is_truncated, created_at
+          text, mentions_json, attachments_json, chain_id, hop_count, is_truncated, created_at
         ) VALUES (
           ${roomId}, ${message.seq}, ${message.id}, ${message.senderType}, ${message.senderId},
           ${message.senderName}, ${message.senderHandle}, ${message.text},
-          ${encodeStringArrayJson(message.mentions)}, ${message.chainId}, ${message.hopCount},
+          ${encodeStringArrayJson(message.mentions)}, ${attachmentsJson}, ${message.chainId}, ${message.hopCount},
           ${isTruncated}, ${message.createdAt}
         )
         ON CONFLICT(room_id, seq) DO UPDATE SET
@@ -3642,6 +3819,7 @@ const make = Effect.gen(function* () {
           sender_handle = excluded.sender_handle,
           text = excluded.text,
           mentions_json = excluded.mentions_json,
+          attachments_json = excluded.attachments_json,
           chain_id = excluded.chain_id,
           hop_count = excluded.hop_count,
           is_truncated = excluded.is_truncated,
@@ -5179,6 +5357,9 @@ const make = Effect.gen(function* () {
                   senderHandle: null,
                   senderAgentId: null,
                   text: messageText,
+                  ...(request.attachments && request.attachments.length > 0
+                    ? { attachments: request.attachments }
+                    : {}),
                   clientMessageId,
                 });
                 return {
@@ -5250,6 +5431,9 @@ const make = Effect.gen(function* () {
         roomId: request.roomId,
         dispatchId: request.dispatchId,
         text: request.text,
+        ...(request.attachments && request.attachments.length > 0
+          ? { attachments: request.attachments }
+          : {}),
       });
     } else {
       yield* failHostDispatchFn({
@@ -5453,6 +5637,7 @@ const make = Effect.gen(function* () {
     input: GroupRoomSendMessageInput,
   ) {
     const room = yield* loadRoomRow(input.roomId);
+    const uploads = (input.attachments ?? []).slice(0, ROOM_MEDIA_MAX_PER_MESSAGE);
     if (room.role === "host") {
       if (serializedStringByteLength(input.text) > HOST_MESSAGE_MAX_SERIALIZED_BYTES) {
         return yield* new GroupRoomError({
@@ -5460,6 +5645,19 @@ const make = Effect.gen(function* () {
           detail:
             "Message is too large to sync to room members. Please shorten it or split it into smaller messages.",
         });
+      }
+      const savedAttachments: Array<GroupRoomAttachment> = [];
+      for (const upload of uploads) {
+        const bytes = decodeBase64Bytes(upload.dataBase64);
+        if (!bytes) continue;
+        const saved = saveRoomMediaFile({
+          attachmentsDir: mediaAttachmentsDir,
+          roomId: input.roomId,
+          name: upload.name,
+          mimeType: upload.mimeType,
+          bytes,
+        });
+        if (saved) savedAttachments.push(saved);
       }
       return yield* Effect.uninterruptible(
         Effect.gen(function* () {
@@ -5481,6 +5679,7 @@ const make = Effect.gen(function* () {
                   senderHandle: null,
                   senderAgentId: null,
                   text: input.text,
+                  ...(savedAttachments.length > 0 ? { attachments: savedAttachments } : {}),
                   clientMessageId: input.clientMessageId,
                 });
                 return {
@@ -5508,6 +5707,23 @@ const make = Effect.gen(function* () {
       });
     }
 
+    const uploadedAttachments: Array<GroupRoomAttachment> = [];
+    for (const upload of uploads) {
+      const bytes = decodeBase64Bytes(upload.dataBase64);
+      if (!bytes) continue;
+      const mime = normalizeImageMimeType(upload.mimeType, upload.name);
+      if (!mime) continue;
+      const uploaded = yield* uploadImageToHostPeer({
+        hostUrl: room.host_url,
+        memberToken: room.member_token,
+        roomId: input.roomId,
+        name: upload.name,
+        mimeType: mime,
+        bytes,
+      });
+      if (uploaded) uploadedAttachments.push(uploaded);
+    }
+
     const responseText = yield* postToHostPeer({
       hostUrl: room.host_url,
       path: "/messages",
@@ -5516,6 +5732,7 @@ const make = Effect.gen(function* () {
         kind: "human_message",
         roomId: input.roomId,
         text: input.text,
+        ...(uploadedAttachments.length > 0 ? { attachments: uploadedAttachments } : {}),
         ...(input.clientMessageId === undefined ? {} : { clientMessageId: input.clientMessageId }),
       } satisfies GroupRoomPeerMessageRequest,
     });
@@ -5771,6 +5988,12 @@ const make = Effect.gen(function* () {
             input.runtimeMode !== undefined
               ? input.runtimeMode
               : parseStoredRuntimeMode(room.local_runtime_mode);
+          const nextShareReasoning =
+            input.shareReasoning !== undefined
+              ? input.shareReasoning
+                ? 1
+                : 0
+              : room.share_reasoning;
           const nextHostUrl =
             room.role === "host" && validatedHostUrl !== undefined
               ? validatedHostUrl
@@ -5809,6 +6032,7 @@ const make = Effect.gen(function* () {
                 local_project_id = ${nextProjectId},
                 local_model_selection_json = ${nextModelSelection ? encodeModelSelectionJson(nextModelSelection) : null},
                 local_runtime_mode = ${nextRuntimeMode},
+                share_reasoning = ${nextShareReasoning},
                 backing_thread_id = ${projectChanged ? null : room.backing_thread_id},
                 state_version = state_version + ${room.role === "host" ? 1 : 0},
                 updated_at = ${yield* nowIso}
@@ -6123,6 +6347,101 @@ const make = Effect.gen(function* () {
     return { left: true as const };
   });
 
+  const uploadPeerMedia = Effect.fn("GroupRoomService.uploadPeerMedia")(function* (input: {
+    readonly memberToken: string;
+    readonly roomId: GroupRoomId;
+    readonly name: string;
+    readonly mimeType: string;
+    readonly bytes: Uint8Array;
+  }) {
+    yield* authenticatePeerToken(input.roomId, input.memberToken);
+    const saved = saveRoomMediaFile({
+      attachmentsDir: mediaAttachmentsDir,
+      roomId: input.roomId,
+      name: input.name,
+      mimeType: input.mimeType,
+      bytes: input.bytes,
+    });
+    if (!saved) {
+      return yield* new GroupRoomError({
+        reason: "invalid_request",
+        detail: "Unsupported image format or image exceeds 6 MiB limit.",
+      });
+    }
+    return saved;
+  });
+
+  const downloadPeerMedia = Effect.fn("GroupRoomService.downloadPeerMedia")(function* (input: {
+    readonly memberToken: string;
+    readonly roomId: GroupRoomId;
+    readonly attachmentId: string;
+  }) {
+    yield* authenticatePeerToken(input.roomId, input.memberToken);
+    const loaded = readRoomMediaFile({
+      attachmentsDir: mediaAttachmentsDir,
+      roomId: input.roomId,
+      attachmentId: input.attachmentId,
+    });
+    if (!loaded) {
+      return yield* new GroupRoomError({
+        reason: "not_found",
+        detail: "Room media attachment not found.",
+      });
+    }
+    return loaded;
+  });
+
+  const readRoomMedia = Effect.fn("GroupRoomService.readRoomMedia")(function* (input: {
+    readonly roomId: GroupRoomId;
+    readonly attachmentId: string;
+    readonly mimeType: string;
+  }) {
+    const local = readRoomMediaFile({
+      attachmentsDir: mediaAttachmentsDir,
+      roomId: input.roomId,
+      attachmentId: input.attachmentId,
+    });
+    if (local) return local;
+
+    const roomResult = yield* loadRoomRow(input.roomId).pipe(Effect.option);
+    if (
+      roomResult._tag !== "Some" ||
+      roomResult.value.role !== "joined" ||
+      !roomResult.value.host_url ||
+      !roomResult.value.member_token
+    ) {
+      return null;
+    }
+    const validatedOrigin = validateRoomHostUrl(roomResult.value.host_url);
+    if (!validatedOrigin) return null;
+
+    const req = HttpClientRequest.get(
+      `${validatedOrigin}${GROUP_ROOM_PEER_ROUTE_PREFIX}/media?roomId=${encodeURIComponent(input.roomId)}&id=${encodeURIComponent(input.attachmentId)}`,
+    ).pipe(HttpClientRequest.setHeader("authorization", `Bearer ${roomResult.value.member_token}`));
+    const fetched = yield* Effect.scoped(
+      Effect.gen(function* () {
+        const res = yield* httpClient.execute(req).pipe(Effect.timeout(PEER_POST_TIMEOUT));
+        if (res.status < 200 || res.status >= 300) return null;
+        const buf = yield* res.arrayBuffer;
+        return {
+          bytes: new Uint8Array(buf),
+          mimeType:
+            normalizeImageMimeType(res.headers["content-type"], undefined) ?? input.mimeType,
+        };
+      }),
+    ).pipe(Effect.orElseSucceed(() => null));
+    if (fetched === null) return null;
+    saveRoomMediaFile({
+      attachmentsDir: mediaAttachmentsDir,
+      roomId: input.roomId,
+      id: input.attachmentId,
+      name: `${input.attachmentId}.png`,
+      mimeType: fetched.mimeType,
+      bytes: fetched.bytes,
+    });
+    return fetched;
+  });
+
   const events = Stream.fromPubSub(uiPubSub);
 
   return GroupRoomService.of({
@@ -6144,6 +6463,9 @@ const make = Effect.gen(function* () {
     peerStream,
     handlePeerMessage,
     handlePeerControl,
+    uploadPeerMedia,
+    downloadPeerMedia,
+    readRoomMedia,
   });
 });
 

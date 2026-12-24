@@ -524,6 +524,7 @@ const migrationEntries = [
     () => import("./Migrations/182_GroupRoomsStateVersionAndBinaryRepair.ts"),
   ],
   [183, "GroupRoomsMirrorThread", () => import("./Migrations/183_GroupRoomsMirrorThread.ts")],
+  [184, "GroupRoomsShareReasoning", () => import("./Migrations/184_GroupRoomsShareReasoning.ts")],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);

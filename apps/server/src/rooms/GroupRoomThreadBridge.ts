@@ -1,3 +1,6 @@
+// oxlint-disable effecttsgo/node-builtin-import -- synchronous attachment byte reads mirror attachmentStore.ts
+import * as NodeFS from "node:fs";
+
 import {
   CommandId,
   EventId,
@@ -10,7 +13,9 @@ import {
   RunId,
   ThreadId,
   TurnItemId,
+  type ChatAttachment,
   type GroupRoomAgentProgress,
+  type GroupRoomAttachmentUpload,
   type GroupRoomDetail,
   type GroupRoomMessage,
   type ModelSelection,
@@ -33,15 +38,54 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { resolveAttachmentPath, resolveAttachmentPathById } from "../attachmentStore.ts";
+import * as ServerConfig from "../config.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as GroupRoomService from "./GroupRoomService.ts";
+import {
+  materializeRoomImageForThread,
+  normalizeImageMimeType,
+  ROOM_MEDIA_MAX_BYTES,
+  ROOM_MEDIA_MAX_PER_MESSAGE,
+} from "./roomMedia.ts";
 
 const NATIVE_MENTION_LINK_RE = /\[(@[a-zA-Z0-9][a-zA-Z0-9_-]{0,31})\]\([^)\s]+\)/g;
 
 export function unwrapNativeRoomMentions(text: string): string {
   return text.replace(NATIVE_MENTION_LINK_RE, "$1");
+}
+
+function readOutgoingImageUploads(
+  attachmentsDir: string | null,
+  attachments: ReadonlyArray<ChatAttachment>,
+): ReadonlyArray<GroupRoomAttachmentUpload> {
+  if (!attachmentsDir || attachments.length === 0) return [];
+  const uploads: Array<GroupRoomAttachmentUpload> = [];
+  for (const att of attachments) {
+    if (uploads.length >= ROOM_MEDIA_MAX_PER_MESSAGE) break;
+    if (att.type !== "image") continue;
+    const mime = normalizeImageMimeType(att.mimeType, att.name);
+    if (!mime) continue;
+    const resolved =
+      resolveAttachmentPath({ attachmentsDir, attachment: att }) ??
+      resolveAttachmentPathById({ attachmentsDir, attachmentId: att.id });
+    if (!resolved || !NodeFS.existsSync(resolved)) continue;
+    try {
+      const stat = NodeFS.statSync(resolved);
+      if (!stat.isFile() || stat.size === 0 || stat.size > ROOM_MEDIA_MAX_BYTES) continue;
+      const bytes = NodeFS.readFileSync(resolved);
+      uploads.push({
+        name: att.name,
+        mimeType: mime,
+        dataBase64: bytes.toString("base64"),
+      });
+    } catch {
+      continue;
+    }
+  }
+  return uploads;
 }
 
 function sanitizeOwnerSegment(ownerName: string): string {
@@ -78,10 +122,12 @@ function makeThreadMessageEvents(input: {
   readonly ordinal: number;
   readonly role: "user" | "assistant";
   readonly text: string;
+  readonly attachments?: ReadonlyArray<ChatAttachment> | undefined;
   readonly createdAt: string;
 }): ReadonlyArray<OrchestrationV2DomainEvent> {
   const at = DateTime.makeUnsafe(input.createdAt);
   const turnItemId = TurnItemId.make(`${input.eventPrefix}:turn-item:${input.messageId}`);
+  const chatAttachments = input.attachments ? [...input.attachments] : [];
   // Give each mirrored assistant message its own distinct runId + final_answer phase so T3's
   // ThreadFeed never folds consecutive messages from different room participants into a work log.
   const assistantRunId =
@@ -111,7 +157,7 @@ function makeThreadMessageEvents(input: {
     nodeId: null,
     role: input.role,
     text: input.text,
-    attachments: [],
+    attachments: chatAttachments,
     streaming: false,
     createdAt: at,
     updatedAt: at,
@@ -126,7 +172,7 @@ function makeThreadMessageEvents(input: {
           messageId: input.messageId,
           inputIntent: "turn_start",
           text: input.text,
-          attachments: [],
+          attachments: chatAttachments,
         }
       : {
           ...common,
@@ -134,6 +180,7 @@ function makeThreadMessageEvents(input: {
           phase: "final_answer",
           messageId: input.messageId,
           text: input.text,
+          ...(chatAttachments.length > 0 ? { attachments: chatAttachments } : {}),
           streaming: false,
         };
   return [
@@ -187,6 +234,10 @@ const make = Effect.gen(function* () {
   const threadManagement = yield* ThreadManagementService.ThreadManagementService;
   const eventSink = yield* EventSink.EventSinkV2;
   const projectStore = yield* ProjectStore.ProjectStoreV2;
+  const serverConfigOpt = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+  const attachmentsDir = Option.isSome(serverConfigOpt)
+    ? serverConfigOpt.value.attachmentsDir
+    : null;
   const serviceScope = yield* Effect.scope;
   const roomLocks = new Map<string, Semaphore.Semaphore>();
   const threadMaxOrdinal = new Map<string, number>();
@@ -371,13 +422,42 @@ const make = Effect.gen(function* () {
       const overrideId = options?.messageIdByRoomMessageId?.get(msg.id);
       const messageId = overrideId ?? MessageId.make(`room-mirror:${roomId}:${msg.seq}`);
       const ordinal = yield* allocateOrdinal(threadId, msg.seq);
+      const materializedAttachments: Array<ChatAttachment> = [];
+      if (attachmentsDir && msg.attachments && msg.attachments.length > 0) {
+        for (const att of msg.attachments) {
+          const media = yield* groupRooms
+            .readRoomMedia({
+              roomId,
+              attachmentId: att.id,
+              mimeType: att.mimeType,
+            })
+            .pipe(Effect.orElseSucceed(() => null));
+          if (!media) continue;
+          const chatAtt = materializeRoomImageForThread({
+            attachmentsDir,
+            threadId,
+            attachment: att,
+            bytes: media.bytes,
+          });
+          if (chatAtt) materializedAttachments.push(chatAtt);
+        }
+      }
+      const displayText =
+        materializedAttachments.length > 0 && msg.text.trim() === "(image)"
+          ? formatted.role === "user"
+            ? ""
+            : msg.senderType === "human"
+              ? `**${msg.senderName}:**`
+              : `**@${msg.senderHandle ?? msg.senderName}** *(agent)*:`
+          : formatted.text;
       const events = makeThreadMessageEvents({
         eventPrefix: "room-mirror",
         threadId,
         messageId,
         ordinal,
         role: formatted.role,
-        text: formatted.text,
+        text: displayText,
+        ...(materializedAttachments.length > 0 ? { attachments: materializedAttachments } : {}),
         createdAt: msg.createdAt,
       });
       const written = yield* eventSink.write({ events }).pipe(Effect.result);
@@ -644,8 +724,10 @@ const make = Effect.gen(function* () {
         .pipe(Effect.ignore);
     }
 
+    const outgoingAttachments = readOutgoingImageUploads(attachmentsDir, command.attachments);
+
     const text = unwrapNativeRoomMentions(command.text).trim();
-    if (!text) {
+    if (!text && outgoingAttachments.length === 0) {
       return { sequence: 0 };
     }
 
@@ -737,6 +819,18 @@ const make = Effect.gen(function* () {
       );
       return { sequence };
     }
+    if (lower === "/reasoning on" || lower === "/reasoning off") {
+      const enabled = lower === "/reasoning on";
+      yield* groupRooms.updateLocalAgent({ roomId, shareReasoning: enabled });
+      const sequence = yield* appendLocalNotice(
+        roomId,
+        command.threadId,
+        enabled
+          ? "Reasoning text sharing is now **ON** for your agent in this room (status labels + thinking text)."
+          : "Reasoning text sharing is now **OFF** for your agent in this room (status labels only, e.g. Running command...).",
+      );
+      return { sequence };
+    }
     if (lower === "/stop") {
       const res = yield* groupRooms.stopAll({ roomId });
       let sequence = yield* syncRoom(roomId);
@@ -789,7 +883,11 @@ const make = Effect.gen(function* () {
       return { sequence };
     }
 
-    const sent = yield* groupRooms.sendMessage({ roomId, text });
+    const sent = yield* groupRooms.sendMessage({
+      roomId,
+      text: text || "(image)",
+      ...(outgoingAttachments.length > 0 ? { attachments: outgoingAttachments } : {}),
+    });
     const sequence = yield* syncRoom(roomId, {
       messageIdByRoomMessageId: new Map([[sent.messageId, command.messageId]]),
     });
