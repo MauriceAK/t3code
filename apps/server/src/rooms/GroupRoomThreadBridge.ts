@@ -115,7 +115,7 @@ export function formatRoomMessageForThread(
   return { role: "assistant", text: `*${message.text}*` };
 }
 
-function makeThreadMessageEvents(input: {
+export function makeThreadMessageEvents(input: {
   readonly eventPrefix: string;
   readonly threadId: ThreadId;
   readonly messageId: MessageId;
@@ -124,6 +124,13 @@ function makeThreadMessageEvents(input: {
   readonly text: string;
   readonly attachments?: ReadonlyArray<ChatAttachment> | undefined;
   readonly createdAt: string;
+  readonly completedRun?:
+    | {
+        readonly ordinal: number;
+        readonly modelSelection: ModelSelection;
+        readonly completedAt: string;
+      }
+    | undefined;
 }): ReadonlyArray<OrchestrationV2DomainEvent> {
   const at = DateTime.makeUnsafe(input.createdAt);
   const turnItemId = TurnItemId.make(`${input.eventPrefix}:turn-item:${input.messageId}`);
@@ -183,7 +190,7 @@ function makeThreadMessageEvents(input: {
           ...(chatAttachments.length > 0 ? { attachments: chatAttachments } : {}),
           streaming: false,
         };
-  return [
+  const events: Array<OrchestrationV2DomainEvent> = [
     {
       id: EventId.make(`${input.eventPrefix}:message:${input.messageId}`),
       type: "message.updated",
@@ -199,6 +206,35 @@ function makeThreadMessageEvents(input: {
       payload: turnItem,
     },
   ];
+  if (assistantRunId !== null && input.completedRun) {
+    const runAt = DateTime.makeUnsafe(input.completedRun.completedAt);
+    events.push({
+      id: EventId.make(`${input.eventPrefix}:run-ev:${input.messageId}`),
+      type: "run.updated",
+      threadId: input.threadId,
+      runId: assistantRunId,
+      providerInstanceId: input.completedRun.modelSelection.instanceId,
+      occurredAt: runAt,
+      payload: {
+        id: assistantRunId,
+        threadId: input.threadId,
+        ordinal: input.completedRun.ordinal,
+        providerInstanceId: input.completedRun.modelSelection.instanceId,
+        modelSelection: input.completedRun.modelSelection,
+        providerThreadId: null,
+        userMessageId: input.messageId,
+        rootNodeId: null,
+        activeAttemptId: null,
+        status: "completed",
+        requestedAt: runAt,
+        startedAt: runAt,
+        completedAt: runAt,
+        checkpointId: null,
+        contextHandoffId: null,
+      },
+    });
+  }
+  return events;
 }
 
 interface RoomMirrorRow {
@@ -241,6 +277,7 @@ const make = Effect.gen(function* () {
   const serviceScope = yield* Effect.scope;
   const roomLocks = new Map<string, Semaphore.Semaphore>();
   const threadMaxOrdinal = new Map<string, number>();
+  const threadMaxRunOrdinal = new Map<string, number>();
   const liveProgressState = new Map<
     string,
     {
@@ -268,6 +305,23 @@ const make = Effect.gen(function* () {
     }
     const next = Math.max(current + 1, minOrdinal);
     threadMaxOrdinal.set(threadId, next);
+    return next;
+  });
+
+  const allocateRunOrdinal = Effect.fn("GroupRoomThreadBridge.allocateRunOrdinal")(function* (
+    threadId: ThreadId,
+  ) {
+    let current = threadMaxRunOrdinal.get(threadId);
+    if (current === undefined) {
+      const rows = yield* sql<{ readonly max_ord: number | null }>`
+        SELECT MAX(ordinal) AS max_ord
+        FROM orchestration_v2_projection_runs
+        WHERE thread_id = ${threadId}
+      `.pipe(Effect.orElseSucceed(() => []));
+      current = rows[0]?.max_ord ?? 0;
+    }
+    const next = Math.max(1, current + 1);
+    threadMaxRunOrdinal.set(threadId, next);
     return next;
   });
 
@@ -450,6 +504,35 @@ const make = Effect.gen(function* () {
               ? `**${msg.senderName}:**`
               : `**@${msg.senderHandle ?? msg.senderName}** *(agent)*:`
           : formatted.text;
+      const modelSelection: ModelSelection = detail.localConfig.modelSelection ?? {
+        instanceId: ProviderInstanceId.make("codex"),
+        model: "default",
+      };
+      const shouldRecordUnreadCompletion =
+        msg.senderType === "agent" ||
+        (msg.senderType === "human" && msg.senderId !== detail.room.localMemberId);
+      let completedRun:
+        | {
+            readonly ordinal: number;
+            readonly modelSelection: ModelSelection;
+            readonly completedAt: string;
+          }
+        | undefined;
+      if (shouldRecordUnreadCompletion) {
+        const runOrdinal = yield* allocateRunOrdinal(threadId);
+        const nowUtc = yield* DateTime.now;
+        const msgUtc = DateTime.makeUnsafe(msg.createdAt);
+        // Clamp live arrivals up to local now so peer clock skew never hides the unread indicator.
+        const completedAt =
+          lastMirroredSeq > 0 && DateTime.toEpochMillis(nowUtc) > DateTime.toEpochMillis(msgUtc)
+            ? DateTime.formatIso(nowUtc)
+            : msg.createdAt;
+        completedRun = {
+          ordinal: runOrdinal,
+          modelSelection,
+          completedAt,
+        };
+      }
       const events = makeThreadMessageEvents({
         eventPrefix: "room-mirror",
         threadId,
@@ -459,6 +542,7 @@ const make = Effect.gen(function* () {
         text: displayText,
         ...(materializedAttachments.length > 0 ? { attachments: materializedAttachments } : {}),
         createdAt: msg.createdAt,
+        ...(completedRun ? { completedRun } : {}),
       });
       const written = yield* eventSink.write({ events }).pipe(Effect.result);
       if (written._tag === "Failure") {
