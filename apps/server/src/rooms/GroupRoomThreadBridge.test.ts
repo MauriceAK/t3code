@@ -50,7 +50,19 @@ describe("GroupRoomThreadBridge helpers", () => {
         { ...base, senderType: "human", senderId: "friend", senderName: "Alex", text: "hey!" },
         "me",
       ),
-    ).toEqual({ role: "assistant", text: "**Alex:** hey!" });
+    ).toEqual({
+      role: "user",
+      text: "hey!",
+      guestContext: {
+        version: 1,
+        guest: {
+          guestMessageId: "m1",
+          name: "Alex",
+          text: "hey!",
+        },
+        records: [],
+      },
+    });
 
     expect(
       formatRoomMessageForThread(
@@ -64,7 +76,7 @@ describe("GroupRoomThreadBridge helpers", () => {
         },
         "me",
       ),
-    ).toEqual({ role: "assistant", text: "**@alex-agent** *(agent)*:\n\nOn it." });
+    ).toEqual({ role: "assistant", text: "`@alex-agent`\n\nOn it." });
 
     expect(
       formatRoomMessageForThread(

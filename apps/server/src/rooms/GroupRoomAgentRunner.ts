@@ -86,7 +86,6 @@ export class GroupRoomAgentRunner extends Context.Service<
 >()("t3/rooms/GroupRoomAgentRunner") {}
 
 const WAIT_SLICE_MS = 30_000;
-const MAX_WAIT_SLICES = 20;
 const PROGRESS_POLL_INTERVAL = Duration.millis(700);
 const PROGRESS_REASONING_MAX_CHARS = 3_500;
 
@@ -727,7 +726,8 @@ const makeFromOrchestration = Effect.gen(function* () {
     const waitLoop = Effect.gen(function* () {
       let finalRun = null;
       let timedOut = true;
-      for (let slice = 0; slice < MAX_WAIT_SLICES; slice++) {
+      // Wait across 30s slices until the run settles or is explicitly cancelled — no hard 10m cutoff.
+      while (!input.isCancelled?.()) {
         const waited = yield* threadManagement
           .waitForThread({
             projectId: effectiveProjectId,

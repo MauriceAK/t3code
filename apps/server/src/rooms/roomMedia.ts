@@ -190,7 +190,10 @@ export function extractLocalImagesFromReply(input: {
   for (const rawMatch of promotedRawMatches) {
     cleanedText = cleanedText.replace(rawMatch, "").replace(/\n{3,}/g, "\n\n");
   }
-  return { images, cleanedText: cleanedText.trim() };
+  return {
+    images,
+    cleanedText: promotedRawMatches.size > 0 ? cleanedText.trim() : input.text,
+  };
 }
 
 export function materializeRoomImageForThread(input: {

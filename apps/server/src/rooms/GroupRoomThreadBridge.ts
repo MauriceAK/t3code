@@ -4,10 +4,14 @@ import * as NodeFS from "node:fs";
 import {
   CommandId,
   EventId,
+  GUEST_MESSAGE_MAX_LENGTH,
+  GUEST_NAME_MAX_LENGTH,
   GroupRoomDisplayName,
   GroupRoomError,
   GroupRoomId,
   GroupRoomTitle,
+  GuestMessageId,
+  MAX_GROUP_ROOM_AGENT_TURNS,
   MessageId,
   ProviderInstanceId,
   RunId,
@@ -19,6 +23,7 @@ import {
   type GroupRoomDetail,
   type GroupRoomMessage,
   type ModelSelection,
+  type OrchestrationMessageContext,
   type OrchestrationV2Command,
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2DomainEvent,
@@ -98,18 +103,38 @@ function sanitizeOwnerSegment(ownerName: string): string {
 export function formatRoomMessageForThread(
   message: GroupRoomMessage,
   localMemberId: string,
-): { readonly role: "user" | "assistant"; readonly text: string } {
+): {
+  readonly role: "user" | "assistant";
+  readonly text: string;
+  readonly guestContext?: OrchestrationMessageContext | undefined;
+} {
   if (message.senderType === "human" && message.senderId === localMemberId) {
     return { role: "user", text: message.text };
   }
   if (message.senderType === "human") {
+    const trimmedName = message.senderName.trim().slice(0, GUEST_NAME_MAX_LENGTH) || "Friend";
+    if (message.text.length <= GUEST_MESSAGE_MAX_LENGTH) {
+      return {
+        role: "user",
+        text: message.text,
+        guestContext: {
+          version: 1,
+          guest: {
+            guestMessageId: GuestMessageId.make(message.id),
+            name: trimmedName,
+            text: message.text,
+          },
+          records: [],
+        },
+      };
+    }
     return { role: "assistant", text: `**${message.senderName}:** ${message.text}` };
   }
   if (message.senderType === "agent") {
     const label = message.senderHandle ? `@${message.senderHandle}` : message.senderName;
     return {
       role: "assistant",
-      text: `**${label}** *(agent)*:\n\n${message.text}`,
+      text: `\`${label}\`\n\n${message.text}`,
     };
   }
   return { role: "assistant", text: `*${message.text}*` };
@@ -122,6 +147,7 @@ export function makeThreadMessageEvents(input: {
   readonly ordinal: number;
   readonly role: "user" | "assistant";
   readonly text: string;
+  readonly context?: OrchestrationMessageContext | undefined;
   readonly attachments?: ReadonlyArray<ChatAttachment> | undefined;
   readonly createdAt: string;
   readonly completedRun?:
@@ -169,6 +195,7 @@ export function makeThreadMessageEvents(input: {
     nodeId: null,
     role: input.role,
     text: input.text,
+    ...(input.context ? { context: input.context } : {}),
     attachments: chatAttachments,
     streaming: false,
     createdAt: at,
@@ -184,6 +211,7 @@ export function makeThreadMessageEvents(input: {
           messageId: input.messageId,
           inputIntent: "turn_start",
           text: input.text,
+          ...(input.context ? { context: input.context } : {}),
           attachments: chatAttachments,
         }
       : {
@@ -662,14 +690,24 @@ const make = Effect.gen(function* () {
           if (chatAtt) materializedAttachments.push(chatAtt);
         }
       }
-      const displayText =
-        materializedAttachments.length > 0 && msg.text.trim() === "(image)"
-          ? formatted.role === "user"
-            ? ""
-            : msg.senderType === "human"
-              ? `**${msg.senderName}:**`
-              : `**@${msg.senderHandle ?? msg.senderName}** *(agent)*:`
-          : formatted.text;
+      const isImagePlaceholder =
+        materializedAttachments.length > 0 && msg.text.trim() === "(image)";
+      const displayText = isImagePlaceholder
+        ? formatted.role === "user"
+          ? ""
+          : msg.senderType === "human"
+            ? `**${msg.senderName}:**`
+            : `\`@${msg.senderHandle ?? msg.senderName}\``
+        : formatted.text;
+      const guestContext: OrchestrationMessageContext | undefined =
+        formatted.guestContext && formatted.guestContext.guest
+          ? isImagePlaceholder
+            ? {
+                ...formatted.guestContext,
+                guest: { ...formatted.guestContext.guest, text: "" },
+              }
+            : formatted.guestContext
+          : undefined;
       const modelSelection: ModelSelection = detail.localConfig.modelSelection ?? {
         instanceId: ProviderInstanceId.make("codex"),
         model: "default",
@@ -698,6 +736,7 @@ const make = Effect.gen(function* () {
         ordinal,
         role: formatted.role,
         text: displayText,
+        ...(guestContext ? { context: guestContext } : {}),
         ...(materializedAttachments.length > 0 ? { attachments: materializedAttachments } : {}),
         createdAt: msg.createdAt,
         completedRun,
@@ -1085,6 +1124,44 @@ const make = Effect.gen(function* () {
         enabled
           ? "Reasoning text sharing is now **ON** for your agent in this room (status labels + thinking text)."
           : "Reasoning text sharing is now **OFF** for your agent in this room (status labels only, e.g. Running command...).",
+      );
+      return { sequence };
+    }
+    if (lower === "/fuse" || lower.startsWith("/fuse ")) {
+      const arg = text.slice("/fuse".length).trim().toLowerCase();
+      if (arg.length === 0) {
+        const current = yield* groupRooms.get({ roomId });
+        const sequence = yield* appendLocalNotice(
+          roomId,
+          command.threadId,
+          `Agent loop fuse is currently **${current.policy.maxConsecutiveAgentTurns}** consecutive agent turns. Use \`/fuse 25\` or \`/fuse off\` (sets ${MAX_GROUP_ROOM_AGENT_TURNS}).`,
+        );
+        return { sequence };
+      }
+      const nextLimit =
+        arg === "off" || arg === "max"
+          ? MAX_GROUP_ROOM_AGENT_TURNS
+          : /^\d+$/.test(arg)
+            ? Number.parseInt(arg, 10)
+            : Number.NaN;
+      if (!Number.isInteger(nextLimit) || nextLimit < 1 || nextLimit > MAX_GROUP_ROOM_AGENT_TURNS) {
+        const sequence = yield* appendLocalNotice(
+          roomId,
+          command.threadId,
+          `Usage: \`/fuse <1-${MAX_GROUP_ROOM_AGENT_TURNS}>\` or \`/fuse off\`.`,
+        );
+        return { sequence };
+      }
+      yield* groupRooms.updatePolicy({
+        roomId,
+        policy: { maxConsecutiveAgentTurns: nextLimit },
+      });
+      const sequence = yield* appendLocalNotice(
+        roomId,
+        command.threadId,
+        arg === "off" || arg === "max"
+          ? `Agent loop fuse raised to max (**${nextLimit}** consecutive turns).`
+          : `Agent loop fuse set to **${nextLimit}** consecutive agent turns.`,
       );
       return { sequence };
     }
