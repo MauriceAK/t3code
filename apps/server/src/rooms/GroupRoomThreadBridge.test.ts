@@ -127,10 +127,21 @@ describe("GroupRoomThreadBridge helpers", () => {
       completedRun: {
         ordinal: 4,
         modelSelection,
-        completedAt: "2026-12-24T14:31:00.000Z",
+        completedAt: null,
+        occurredAt: "2026-12-24T14:31:00.000Z",
       },
     });
-    expect(userEvents.map((e) => e.type)).toEqual(["message.updated", "turn-item.updated"]);
+    expect(userEvents.map((e) => e.type)).toEqual([
+      "message.updated",
+      "turn-item.updated",
+      "run.updated",
+    ]);
+    const userRunEv = userEvents[2];
+    expect(userRunEv?.type).toBe("run.updated");
+    if (userRunEv?.type === "run.updated") {
+      expect(userRunEv.payload.status).toBe("completed");
+      expect(userRunEv.payload.completedAt).toBeNull();
+    }
   });
 
   it("emits paired running run.updated and streaming reasoning turn-item events for live agent progress", () => {
@@ -193,7 +204,7 @@ describe("GroupRoomThreadBridge helpers", () => {
     expect(doneRun?.type).toBe("run.updated");
     if (doneRun?.type === "run.updated") {
       expect(doneRun.payload.status).toBe("completed");
-      expect(doneRun.payload.completedAt).not.toBeNull();
+      expect(doneRun.payload.completedAt).toBeNull();
     }
   });
 });

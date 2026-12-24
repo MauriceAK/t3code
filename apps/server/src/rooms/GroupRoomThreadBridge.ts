@@ -128,21 +128,26 @@ export function makeThreadMessageEvents(input: {
     | {
         readonly ordinal: number;
         readonly modelSelection: ModelSelection;
-        readonly completedAt: string;
+        readonly completedAt: string | null;
+        readonly occurredAt?: string | undefined;
       }
     | undefined;
 }): ReadonlyArray<OrchestrationV2DomainEvent> {
   const at = DateTime.makeUnsafe(input.createdAt);
   const turnItemId = TurnItemId.make(`${input.eventPrefix}:turn-item:${input.messageId}`);
   const chatAttachments = input.attachments ? [...input.attachments] : [];
-  // Give each mirrored assistant message its own distinct runId + final_answer phase so T3's
-  // ThreadFeed never folds consecutive messages from different room participants into a work log.
-  const assistantRunId =
-    input.role === "assistant" ? RunId.make(`${input.eventPrefix}:run:${input.messageId}`) : null;
+  // Give every mirrored message with a run its own monotonic runId so TurnItemPositionStore
+  // places user, friend, agent, and live-progress items in strict chronological order (never
+  // sorting runless user messages before earlier run-backed messages) and ThreadFeed never folds
+  // consecutive messages from different room participants into a work log.
+  const messageRunId =
+    input.completedRun || input.role === "assistant"
+      ? RunId.make(`${input.eventPrefix}:run:${input.messageId}`)
+      : null;
   const common = {
     id: turnItemId,
     threadId: input.threadId,
-    runId: assistantRunId,
+    runId: messageRunId,
     nodeId: null,
     providerThreadId: null,
     providerTurnId: null,
@@ -160,7 +165,7 @@ export function makeThreadMessageEvents(input: {
     creationSource: "server",
     id: input.messageId,
     threadId: input.threadId,
-    runId: assistantRunId,
+    runId: messageRunId,
     nodeId: null,
     role: input.role,
     text: input.text,
@@ -206,17 +211,23 @@ export function makeThreadMessageEvents(input: {
       payload: turnItem,
     },
   ];
-  if (assistantRunId !== null && input.completedRun) {
-    const runAt = DateTime.makeUnsafe(input.completedRun.completedAt);
+  if (messageRunId !== null && input.completedRun) {
+    const runOccurredAt = DateTime.makeUnsafe(
+      input.completedRun.occurredAt ?? input.completedRun.completedAt ?? input.createdAt,
+    );
+    const runCompletedAt =
+      input.completedRun.completedAt !== null
+        ? DateTime.makeUnsafe(input.completedRun.completedAt)
+        : null;
     events.push({
       id: EventId.make(`${input.eventPrefix}:run-ev:${input.messageId}`),
       type: "run.updated",
       threadId: input.threadId,
-      runId: assistantRunId,
+      runId: messageRunId,
       providerInstanceId: input.completedRun.modelSelection.instanceId,
-      occurredAt: runAt,
+      occurredAt: runOccurredAt,
       payload: {
-        id: assistantRunId,
+        id: messageRunId,
         threadId: input.threadId,
         ordinal: input.completedRun.ordinal,
         providerInstanceId: input.completedRun.modelSelection.instanceId,
@@ -226,9 +237,9 @@ export function makeThreadMessageEvents(input: {
         rootNodeId: null,
         activeAttemptId: null,
         status: "completed",
-        requestedAt: runAt,
-        startedAt: runAt,
-        completedAt: runAt,
+        requestedAt: runOccurredAt,
+        startedAt: runOccurredAt,
+        completedAt: runCompletedAt,
         checkpointId: null,
         contextHandoffId: null,
       },
@@ -278,7 +289,7 @@ export function makeLiveProgressEvents(input: {
       status: input.status,
       requestedAt: input.startedAt,
       startedAt: input.startedAt,
-      completedAt: isDone ? input.updatedAt : null,
+      completedAt: input.status === "interrupted" ? input.updatedAt : null,
       checkpointId: null,
       contextHandoffId: null,
     },
@@ -484,6 +495,7 @@ const make = Effect.gen(function* () {
     const id = MessageId.make(`room-notice:${roomId}:${yield* randomUuidV4}`);
     const now = yield* DateTime.now.pipe(Effect.map(DateTime.formatIso));
     const ordinal = yield* allocateOrdinal(threadId);
+    const runOrdinal = yield* allocateRunOrdinal(threadId);
     const events = makeThreadMessageEvents({
       eventPrefix: "room-mirror",
       threadId,
@@ -492,6 +504,15 @@ const make = Effect.gen(function* () {
       role: "assistant",
       text,
       createdAt: now,
+      completedRun: {
+        ordinal: runOrdinal,
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("codex"),
+          model: "default",
+        },
+        completedAt: null,
+        occurredAt: now,
+      },
     });
     const stored = yield* eventSink.write({ events }).pipe(Effect.orElseSucceed(() => []));
     return stored[stored.length - 1]?.sequence ?? 0;
@@ -656,28 +677,20 @@ const make = Effect.gen(function* () {
       const shouldRecordUnreadCompletion =
         msg.senderType === "agent" ||
         (msg.senderType === "human" && msg.senderId !== detail.room.localMemberId);
-      let completedRun:
-        | {
-            readonly ordinal: number;
-            readonly modelSelection: ModelSelection;
-            readonly completedAt: string;
-          }
-        | undefined;
-      if (shouldRecordUnreadCompletion) {
-        const runOrdinal = yield* allocateRunOrdinal(threadId);
-        const nowUtc = yield* DateTime.now;
-        const msgUtc = DateTime.makeUnsafe(msg.createdAt);
-        // Clamp live arrivals up to local now so peer clock skew never hides the unread indicator.
-        const completedAt =
-          lastMirroredSeq > 0 && DateTime.toEpochMillis(nowUtc) > DateTime.toEpochMillis(msgUtc)
-            ? DateTime.formatIso(nowUtc)
-            : msg.createdAt;
-        completedRun = {
-          ordinal: runOrdinal,
-          modelSelection,
-          completedAt,
-        };
-      }
+      const runOrdinal = yield* allocateRunOrdinal(threadId);
+      const nowUtc = yield* DateTime.now;
+      const msgUtc = DateTime.makeUnsafe(msg.createdAt);
+      // Clamp live arrivals up to local now so peer clock skew never hides the unread indicator.
+      const effectiveAt =
+        lastMirroredSeq > 0 && DateTime.toEpochMillis(nowUtc) > DateTime.toEpochMillis(msgUtc)
+          ? DateTime.formatIso(nowUtc)
+          : msg.createdAt;
+      const completedRun = {
+        ordinal: runOrdinal,
+        modelSelection,
+        completedAt: shouldRecordUnreadCompletion ? effectiveAt : null,
+        occurredAt: effectiveAt,
+      };
       const events = makeThreadMessageEvents({
         eventPrefix: "room-mirror",
         threadId,
@@ -687,7 +700,7 @@ const make = Effect.gen(function* () {
         text: displayText,
         ...(materializedAttachments.length > 0 ? { attachments: materializedAttachments } : {}),
         createdAt: msg.createdAt,
-        ...(completedRun ? { completedRun } : {}),
+        completedRun,
       });
       const written = yield* eventSink.write({ events }).pipe(Effect.result);
       if (written._tag === "Failure") {
