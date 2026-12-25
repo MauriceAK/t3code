@@ -13,6 +13,7 @@ import {
 import {
   formatAgentHeaderPill,
   formatRoomMessageForThread,
+  highlightRoomMentions,
   makeLiveProgressEvents,
   makeThreadMessageEvents,
   unwrapNativeRoomMentions,
@@ -390,5 +391,17 @@ describe("GroupRoomThreadBridge helpers", () => {
       "message.updated",
       "turn-item.updated",
     ]);
+    expect(
+      highlightRoomMentions(
+        "check @daud-agent and @all please",
+        new Set(["daud-agent"]),
+        "context-link",
+      ),
+    ).toBe(
+      "check [@daud-agent](t3-context://v1/mention/daud-agent) and [@all](t3-context://v1/mention/all) please",
+    );
+    expect(highlightRoomMentions("check @daud-agent", new Set(["daud-agent"]), "bold")).toBe(
+      "check **@daud-agent**",
+    );
   });
 });

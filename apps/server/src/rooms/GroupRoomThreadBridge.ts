@@ -105,38 +105,73 @@ function sanitizeOwnerSegment(ownerName: string): string {
 }
 
 export function formatAgentHeaderPill(label: string): string {
-  return `[${label}](file:///agents/${encodeURIComponent(label)})`;
+  const safeId =
+    label
+      .replace(/^@+/, "")
+      .replace(/[^a-z0-9_-]+/gi, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 64) || "agent";
+  // `citation` gives a speech-bubble icon + purple accent on iOS (no file icon), and bold on Web.
+  return `**[${label}](t3-context://v1/citation/${safeId})**`;
+}
+
+const ROOM_MENTION_TOKEN_RE = /(^|[^\w/@[`(])@([a-zA-Z0-9][a-zA-Z0-9_-]{0,31})\b/g;
+
+export function highlightRoomMentions(
+  text: string,
+  knownHandles: ReadonlySet<string>,
+  mode: "context-link" | "bold",
+): string {
+  if (knownHandles.size === 0 && !text.toLowerCase().includes("@all")) {
+    return text;
+  }
+  return text.replace(ROOM_MENTION_TOKEN_RE, (full, prefix: string, rawHandle: string) => {
+    const lower = rawHandle.toLowerCase();
+    if (lower !== "all" && !knownHandles.has(lower)) {
+      return full;
+    }
+    if (mode === "bold") {
+      return `${prefix}**@${rawHandle}**`;
+    }
+    const safeId = rawHandle.replace(/[^a-z0-9_-]+/gi, "-").slice(0, 64) || "agent";
+    return `${prefix}[@${rawHandle}](t3-context://v1/mention/${safeId})`;
+  });
 }
 
 export function formatRoomMessageForThread(
   message: GroupRoomMessage,
   localMemberId: string,
+  knownHandles: ReadonlySet<string> = new Set(),
 ): {
   readonly role: "user" | "assistant";
   readonly text: string;
   readonly guestContext?: OrchestrationMessageContext | undefined;
 } {
   if (message.senderType === "human" && message.senderId === localMemberId) {
-    return { role: "user", text: message.text };
+    return {
+      role: "user",
+      text: highlightRoomMentions(message.text, knownHandles, "context-link"),
+    };
   }
   if (message.senderType === "human") {
     const trimmedName = message.senderName.trim().slice(0, GUEST_NAME_MAX_LENGTH) || "Friend";
-    if (message.text.length <= GUEST_MESSAGE_MAX_LENGTH) {
+    const highlighted = highlightRoomMentions(message.text, knownHandles, "bold");
+    if (highlighted.length <= GUEST_MESSAGE_MAX_LENGTH) {
       return {
         role: "user",
-        text: message.text,
+        text: highlighted,
         guestContext: {
           version: 1,
           guest: {
             guestMessageId: GuestMessageId.make(message.id),
             name: trimmedName,
-            text: message.text,
+            text: highlighted,
           },
           records: [],
         },
       };
     }
-    return { role: "assistant", text: `**${message.senderName}:** ${message.text}` };
+    return { role: "assistant", text: `**${message.senderName}:** ${highlighted}` };
   }
   if (message.senderType === "agent") {
     const label = message.senderHandle ? `@${message.senderHandle}` : message.senderName;
@@ -816,6 +851,7 @@ const make = Effect.gen(function* () {
       .sort((a, b) => a.seq - b.seq);
     if (pending.length === 0) return 0;
 
+    const knownHandles = new Set(detail.agents.map((a) => a.handle.toLowerCase()));
     let highestSeq = lastMirroredSeq;
     let lastEventSequence = 0;
 
@@ -826,7 +862,7 @@ const make = Effect.gen(function* () {
           agentHandle: msg.senderHandle ?? null,
         });
       }
-      const formatted = formatRoomMessageForThread(msg, detail.room.localMemberId);
+      const formatted = formatRoomMessageForThread(msg, detail.room.localMemberId, knownHandles);
       const handleKey =
         msg.senderType === "agent" && msg.senderHandle
           ? `${roomId}:${msg.senderHandle.toLowerCase()}`
